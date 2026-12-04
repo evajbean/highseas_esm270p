@@ -1,0 +1,831 @@
+---
+title: "newprioritizr_alle"
+author: "Alle Brown-Law"
+format: html
+editor: visual
+---
+
+# Clean Prioritizr Code 
+## Author: Alle
+
+Started: 11 November 2026
+Last Updated: 23 November 2026
+
+Building: A **uniform-cost layer** prioritizr problem, without fishing data included
+
+```{r Load libraries}
+#| message: false
+#| warning: false
+
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(rnaturalearthhires)
+library(ggspatial)
+library(ggrepel)
+library(here)
+library(janitor)
+library(tidyverse)
+library(stringr)
+library(prioritizr)
+library(gurobi)
+library(patchwork)
+library(collapse)
+library(data.table)
+library(R.utils)
+library(tidyterra)
+library(job)
+library(ggnewscale)
+library(slam)
+library(sf)
+library(gt)
+```
+
+# NEW CHANGES
+
+1.  Make a uniform cost raster from the 8-yr spatially smoothed fishing raster
+
+- plot & see if I need to crop to the outside-eez
+
+2.  Pull all features, and separately crop (AquaX) or resample (vents & seamounts), then crop, and then mask to the fishing raster. Always resample, crop, mask (in that order)
+
+3.  Stack features together in a multilayer raster
+
+```{r Make a uniform cost raster, using 8-yr spatially smoothed fishing raster as the base}
+
+# Load in the 8-yr, spatially smoothed fishing raster
+fishing_8yr_smooth_bcalb <- rast(here("outputs/fishing_rasts_smoothed", "fishing_8yr_nbrhd_bcalb.tif"))
+
+# Confirming cropping and extent  
+plot(fishing_8yr_smooth_bcalb) # confirmed that it is cropped to the high seas only (nothing within eez)
+fishing_8yr_smooth_bcalb # confirming extent = -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+
+# Make this a uniform cost by multiplying every cell by 0 and then adding 1
+constant_cost <- (fishing_8yr_smooth_bcalb*0)+1
+
+# Confirm that this made a uniform cost raster
+plot(constant_cost) # yes, every cell has a value of 1
+constant_cost # confirming extent = -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax) and CRS = BC Albers
+
+```
+
+```{r Load in and create separate species richness layers for each scenario}
+
+### Note: We accessed and downloaded AquaX species richness data from a locally-hosted version of AquaX. Created a multilayer raster of species richness for use in our analysis. 
+
+## Step 1: Parse out present-day species richness from the AquaX multilayer raster
+
+# Read the AquaX raster - this includes AquaX data from all time projections, cropped to the small bounding box
+aquax_multilayer_bcalb <- rast(here("outputs", "cropped_aquax_multilyr_bcalb.tif"))
+
+# quick plot to get a sense of the data --> 5 data layers total
+plot(aquax_multilayer_bcalb)
+names(aquax_multilayer_bcalb)
+
+## Step 2: extracting each layer (current day, plus two SSP scenarios @ 2050 and 2100)
+spp_rich_current <- aquax_multilayer_bcalb[["n_spp_current"]]
+spp_rich_45_50 <- aquax_multilayer_bcalb[["n_spp_45_50"]]
+spp_rich_45_100 <- aquax_multilayer_bcalb[["n_spp_45_100"]]
+spp_rich_85_50 <- aquax_multilayer_bcalb[["n_spp_85_50"]]
+spp_rich_85_100 <- aquax_multilayer_bcalb[["n_spp_85_100"]]
+
+## Step 3: re-scale all layers because we have target values that are too high to solve
+spp_rich_current_scaled <- spp_rich_current/100
+spp_rich_45_50_scaled <- spp_rich_45_50/100 
+spp_rich_45_100_scaled <- spp_rich_45_100/100 
+spp_rich_85_50_scaled <- spp_rich_85_50/100
+spp_rich_85_100_scaled <- spp_rich_85_100/100
+
+
+# check to see if this worked 
+plot(spp_rich_45_100_scaled) 
+plot(spp_rich_current_scaled)
+plot
+# yes, it worked!
+
+## Step 4: Crop, then mask each species richness layer to the uniform cost raster 
+
+# Create a list of all of our species richness layers for the lapply loop
+species_rich_layers <- list(spp_rich_current_scaled, spp_rich_45_50_scaled, spp_rich_45_100_scaled, spp_rich_85_50_scaled, spp_rich_85_100_scaled) 
+
+# Resample, crop, and mask each layer to the uniform cost raster
+spp_rich_masked <- lapply(species_rich_layers, function(f){
+  f_aligned <- terra::resample(f, constant_cost, method = "near")
+  f_cropped <- terra::crop(f_aligned, constant_cost)
+  f_masked <- terra::mask(f_cropped, constant_cost)
+})
+
+# Check to see if this worked
+plot(spp_rich_masked[[1]]) # Visual inspection (of spp_rich_current) looks good
+spp_rich_masked[[1]] # Confirm extent matches cost raster: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+
+```
+
+```{r Load in other conservation features layers}
+
+## Note: All feature layers are already in BC Albers projection
+
+## 1. Species Richness
+  # loaded in chunk above
+
+## 2. Seamounts
+seamounts_class <- rast(here("outputs", "seamounts_classified_bcalbers.tif"))
+
+# Resample, crop, and mask to the uniform cost raster
+seamounts_masked <- terra::resample(seamounts_class, constant_cost, method = "near") |>
+  terra::crop(constant_cost) |>
+  terra::mask(constant_cost)
+
+# Check plot and extents
+plot(seamounts_masked)
+seamounts_masked # confirm extent matches cost raster: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+
+## 3. Hydrothermal Vents
+vents <- rast(here("outputs", "juandefuca_ventsonly_bcalbers.tif"))
+
+# Resample, crop, and mask to the uniform cost raster
+vents_masked <- terra::resample(vents, constant_cost, method = "near") |>
+  terra::crop(constant_cost) |>
+  terra::mask(constant_cost)
+
+# Check plot and extents
+plot(vents_masked)
+vents_masked # confirm extent matches cost raster: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+
+```
+
+```{r Creating new study area polygon clipped to EEZs, so only high seas included}
+# Code for our finalized study area (as of 14 November 2026)
+
+# Load in bounding box & separate EEZ boundary files
+bbox <- vect(here("clean_data", "studyarea_final.shp"))
+eez <- vect(here("clean_data", "eez_lines_newstudy.shp"))
+
+plot(eez) #matches the limits of our study area
+plot(bbox)
+
+# Define lat/long extent of our study area
+limits <- c(-150, -120, 40, 62)
+
+# pull our previous study area bbox+eez polygon (larger than new study area polygon)
+old_bbox_outside <- vect(here("source_data", "bbox_outside_eez.shp"))
+
+# because our new study area is smaller than our original extent, can just crop polygon to new limits
+bbox_highseas <- crop(old_bbox_outside, ext(bbox))
+plot(bbox_highseas)
+
+# Save to clean_data
+writeVector(bbox_highseas, here("clean_data", "studyarea_final_outside_eez.shp"))
+```
+
+```{r Mask rasters to study area & create feature stack - PRESENT DAY}
+# Define lat/long extent of our study area [UPDATED on Sat 11/14 to new study area - IATTC + FAO]
+limits <- c(-150, -120, 40, 62) # Formerly: (-160, -120, 39, 62)
+
+# Define target projection (BC Albers)
+target_proj <- "EPSG:3005"
+
+# Load in new study area bbox cropped to outside of eezs - already created above
+  # bbox_highseas <- vect(here("clean_data", "studyarea_final_outside_eez.shp))
+
+# Add more vertices along the southern edge, since it's currently a line of constant latitude
+# Reprojecting without this step makes the southern border a straight line between endpoints, instead of an arc
+nrow(geom(bbox_highseas)) #2271 - vertex count before densifying
+
+bbox_densified <- terra::densify(bbox_highseas, interval = 0.1, flat = TRUE) 
+  #flat = TRUE: interpolate in lat/long, so new vertices sit on the 40ºN latitude line, interval is in degrees
+
+nrow(geom(bbox_densified)) #2638 - vertex count after densifying, this means we used a reasonable interval
+
+# Reproject the densified bbox into BC Albers so bbox can be used as the clipping mask
+bbox_bcalb <- terra::project(bbox_densified, "EPSG:3005")
+plot(bbox_bcalb) # has a curved bottom edge! yay!
+
+# Create empty raster grid of bbox that we will mask all layers to. 
+# Required for stacking feature rasters together
+ref <- terra::rast(terra::ext(bbox_bcalb), res = 5000, crs="EPSG:3005")
+ref
+
+########### 
+# Resampled, masked, and cropped in previous code chunks above. Now all we need to do here is combine the feature layers into a multilayer raster
+
+# Make a list of the features we want to combine, then combine into multilayer raster
+features_current <- list(spp_rich_masked[[1]], seamounts_masked, vents_masked)
+
+# Then combine into multilayer raster
+features_current <- terra::rast(features_current)
+
+# Confirm the extents match the cost raster
+plot(features_current)
+features_current # extents: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+
+compareGeom(constant_cost, features_current)
+
+```
+
+```{r Mask rasters to study area & create feature stack - FUTURE SCENARIOS}
+
+# Same code as chunk above, but applying it to the projected species richness layers
+
+# [SKIP if already created] Load in bounding box (bbox clipped to EEZ boundary)
+bbox_highseas <- vect(here("clean_data", "studyarea_final_outside_eez.shp"))
+plot(bbox_highseas)
+
+# [SKIP if already created] Reproject the bbox into BC Albers 
+bbox_bcalb <- terra::project(bbox_highseas, "EPSG:3005")
+plot(bbox_bcalb)
+
+# [SKIP if already created] Create empty raster grid of bbox that we will mask all layers to. 
+ref <- terra::rast(terra::ext(bbox_bcalb), res = 5000, crs="EPSG:3005")
+
+# Align, mask, and create multilayer raster for SSP4.5 2050
+features_45_50 <- list(spp_rich_45_50_scaled, seamounts_class, vents)
+
+features_45_50 <- lapply(features_45_50, function(f){
+  f_aligned <- terra::resample(f, ref, method = "near")
+  terra::mask(f_aligned, bbox_bcalb)
+})
+
+features_45_50 <- terra::rast(features_45_50)
+
+plot(features_45_50)
+
+# Align, mask, and create multilayer raster for SSP8.5 2050
+features_85_50 <- list(spp_rich_85_50_scaled, seamounts_class, vents)
+
+features_85_50 <- lapply(features_85_50, function(f){
+  f_aligned <- terra::resample(f, ref, method = "near")
+  terra::mask(f_aligned, bbox_bcalb)
+})
+
+features_85_50 <- terra::rast(features_85_50)
+
+plot(features_85_50)
+
+# Align, mask, and create multilayer raster for SSP4.5 2100
+features_45_100 <- list(spp_rich_45_100_scaled, seamounts_class, vents)
+
+features_45_100 <- lapply(features_45_100, function(f){
+  f_aligned <- terra::resample(f, ref, method = "near")
+  terra::mask(f_aligned, bbox_bcalb)
+})
+
+features_45_100 <- terra::rast(features_45_100)
+
+plot(features_45_100)
+
+# Align, mask, and create multilayer raster for SSP8.5 2100
+features_85_100 <- list(spp_rich_85_100_scaled, seamounts_class, vents)
+
+features_85_100 <- lapply(features_85_100, function(f){
+  f_aligned <- terra::resample(f, ref, method = "near")
+  terra::mask(f_aligned, bbox_bcalb)
+})
+
+features_85_100 <- terra::rast(features_85_100)
+
+plot(features_85_100)
+```
+
+
+## Building Zero-Cost Prioritizr Problem
+
+```{r Prioritizr problem: no fishing cost, total species richness (current)}
+
+p_0c_current <- problem(x = constant_cost, features = features_current) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_current <- solve(p_0c_current)
+
+plot(sol_0c_current)
+
+# Save raster of solution to outputs
+writeRaster(sol_0c_current, here("outputs/prioritizr_solutions", "sol_0c_current_11-29-26.tif"))
+
+###  Summary Statistics 
+# 1. Feature representation
+eval_feature_representation_summary(p_0c_current, sol_0c_current)
+# Make dataframe
+feat_rep_sol_0c_current <- eval_feature_representation_summary(p_0c_current, sol_0c_current)
+
+# 2. Number of units selected by solution
+eval_n_summary(p_0c_current, sol_0c_current)
+# Make dataframe
+total_units_sol_0c_current <- eval_n_summary(p_0c_current, sol_0c_current) # making it an object
+
+### Calculating total area selected
+# Create an area cost for all cells
+res(constant_cost) # Figuring out the area of each cell (x,y) = 5000, 5000
+
+# Calculate the area of each pixel in square km 
+unit_area_km2 <- prod(res(constant_cost)) / (1000^2) # multiplying meters together (m^2) and dividing by 1000^2 to get km^2
+
+# Multiply number of units selected by solution by unit area
+total_area_sol_0c_current <- total_units_sol_0c_current$n*unit_area_km2
+total_area_sol_0c_current # 456,275 km^2 
+
+# 3. Objective value of solution - same as number of units selected (bc we don't have cost?)
+eval_objective_summary(p_0c_current, sol_0c_current)
+
+# 4. Target coverage
+eval_target_coverage_summary(p_0c_current, sol_0c_current)
+# make data frame
+targ_covrg_sol_0c_current <- eval_target_coverage_summary(p_0c_current, sol_0c_current) |>
+  select(feature, total_amount, absolute_target, absolute_held, relative_held) |>
+  mutate(relative_held = relative_held*100) #percentages instead of decimals
+
+### Creating formatted summary tables using Eva's table formatting functions
+# requires packages: gt (to make table) and webshot2 (to save table as png)
+
+# features df should have 5 columns
+# 1. feature
+# 2. total_amount = total number of that feature in area
+# 3. absolute_target
+# 4. absolute_held
+# 5. relative_held 
+
+# these are all part of the eval_target_coverage output but you should select them out of the larger output
+
+features_summarytable <- function(df, subtitle){
+  
+  df|>
+    gt(rowname_col = "feature")|>
+    tab_header(title="Features Conserved in Selected Parcels",
+               subtitle="Uniform cost with no fishing effort")|>
+    cols_label(feature="Feature",
+               total_amount = "Feature abundance across study area",
+               absolute_target = "Amount targeted for conservation",
+               absolute_held ="Amount conserved",
+               relative_held = "Percent conserved")|>
+    tab_row_group(label="Hydrothermal Vents", rows=feature %in% "vents")|>
+    tab_row_group(label="Seamounts", rows=feature %in% c("shallow", "middle", "deep"))|>
+    tab_row_group(label="Total Species Richness (in 100s of occurrences)", rows= feature %in% "n_spp_current")|>
+    fmt_number(columns=everything(), decimals=2)|>
+    tab_style(
+      style = cell_borders(sides = "right", color = "grey70", weight = px(1)),
+      locations = list(
+        cells_body(columns = everything()),
+        cells_column_labels(columns = everything())
+      )
+    )|>
+    tab_options(table.font.size=10)
+}
+
+# Apply function to feature data frame
+uniform_cost_feats_summarytable <- features_summarytable(targ_covrg_sol_0c_current)
+
+# Save to outputs using gtsave
+gtsave(data = uniform_cost_feats_summarytable, 
+       filename = "uniform_cost_feats_summarytable_v2.png",
+       path = here("outputs/tables"))
+
+```
+
+```{r Prioritizr problem: no fishing cost, total species richness (current), add neighbor constraints}
+
+# Tried 3,4,6 neighbors and got crazy results. 2 neighbors seems to be maximum for a meaningful output
+
+p_0c_current_neigh <- problem(x = constant_cost, features = features_current) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_neighbor_constraints(2) |> # 2 neighbors required, rook-style 
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_current_neigh <- solve(p_0c_current_neigh)
+
+plot(sol_0c_current_neigh)
+
+# Save raster of solution to outputs
+writeRaster(sol_0c_current_neigh, here("outputs/prioritizr_solutions", "sol_0c_current_2neigh.tif"))
+
+###  Summary Statistics 
+# 1. Feature representation
+eval_feature_representation_summary(p_0c_current_neigh, sol_0c_current_neigh)
+# Make dataframe
+feat_rep_sol_0c_current_neigh <- eval_feature_representation_summary(p_0c_current_neigh, sol_0c_current_neigh)
+
+# 2. Number of units selected by solution
+eval_n_summary(p_0c_current_neigh, sol_0c_current_neigh) #18332
+# Make dataframe
+total_units_sol_0c_current_neigh <- eval_n_summary(p_0c_current_neigh, sol_0c_current_neigh)
+
+# Calculate total area selected: Multiply number of units selected by solution by unit area
+total_area_sol_0c_current_neigh <- total_units_sol_0c_current_neigh$n*unit_area_km2
+total_area_sol_0c_current_neigh # 460,407 km^2
+
+# 3. Target coverage
+eval_target_coverage_summary(p_0c_current_neigh, sol_0c_current_neigh)
+# Make dataframe
+targ_covrg_sol_0c_current_neigh <- eval_target_coverage_summary(p_0c_current_neigh, sol_0c_current_neigh)
+
+```
+
+### Boundary Length Modifier for Zero-Cost Problem
+
+```{r Create boundary matrix}
+# Create boundary matrix
+bm <- boundary_matrix(constant_cost) |>
+  rescale_matrix()
+```
+
+```{r Calibrate BLM}
+
+# Define range of BLM values to test
+blm_values <- c(0, 0.001, 0.005, 0.0075, 0.01, 0.02, 0.03, 0.05, 0.1, 1)
+
+# Create a template tibble of blm_results
+blm_results <- tibble(
+  blm = numeric(), 
+  n_selected = numeric(), 
+  total_cost = numeric(), 
+  boundary = numeric()
+)
+
+# Create a function to loop through all values
+for (blm_val in blm_values) {
+  p_cal <- problem(x = constant_cost, features = features_current) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_binary_decisions() |>
+  add_boundary_penalties(penalty = blm_val, data = bm) |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE) 
+
+sol_cal <- solve(p_cal, run_checks = FALSE)
+
+# Extract the selected pixels (where value == 1)
+sel <- sol_cal == 1
+
+# Calculate total cost
+total_cost_cal <- global(sol_cal*zero_cost, "sum", na.rm = TRUE)$sum
+
+boundary_length <- eval_boundary_summary(p_cal, sol_cal)$boundary
+
+blm_results <- blm_results |>
+  add_row(
+    blm = blm_val,
+    n_selected = nrow(sel),
+    total_cost = total_cost_cal, 
+    boundary = boundary_length
+    )
+}
+
+blm_results
+
+# Create an elbow plot of results to find the optimal BLM value
+elbow_plot <- ggplot(blm_results, aes(x = total_cost, y = boundary)) +
+  geom_point(size = 3) +
+  geom_line() +
+  geom_text(aes(label = blm), vjust = -1, size = 3) +
+  labs(title = "BLM Calibration: Cost vs. Boundary Length", 
+       x = "Total Cost", y = "Boundary Length (lower = more cohesive)") +
+  theme_minimal()
+elbow_plot
+
+## Based on plot, seems like 0.1 is where the "elbow" in the graph is 
+# Elbow = the point past which paying more cost buys only a small further drop in boundary length
+```
+
+```{r Prioritizr problem: no fishing cost, total species richness (current), add BLM of 0.1}
+
+# BLM of 0.1
+p_0c_current_blm <- problem(x = constant_cost, features = features_current) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_boundary_penalties(penalty = 0.1, data = bm)|>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_current_blm <- solve(p_0c_current_blm)
+
+plot(sol_0c_current_blm)
+
+###  Summary Statistics 
+# 1. Feature representation
+eval_feature_representation_summary(p_0c_current_blm, sol_0c_current_blm)
+feat_rep_sol_0c_current_blm <- eval_feature_representation_summary(p_0c_current_blm, sol_0c_current_blm) # make object
+
+# 2. Number of units selected by solution
+eval_n_summary(p_0c_current_blm, sol_0c_current_blm)
+total_units_sol_0c_current_blm <- eval_n_summary(p_0c_current_blm, sol_0c_current_blm) # making it an object
+
+# Calculate total area selected: Multiply number of units selected by solution by unit area
+total_area_sol_0c_current_blm <- total_units_sol_0c_current_blm$n*unit_area_km2
+total_area_sol_0c_current_blm # 437,361.7 km^2
+
+# 3. Target coverage
+eval_target_coverage_summary(p_0c_current_blm, sol_0c_current_blm)
+targ_covrg_sol_0c_current_blm <- eval_target_coverage_summary(p_0c_current_blm, sol_0c_current_blm)
+
+
+# BLM of 0.05
+p_0c_current_blm.05 <- problem(x = zero_cost, features = features_current) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_boundary_penalties(penalty = 0.05, data = bm)|>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_current_blm.05 <- solve(p_0c_current_blm.05)
+
+plot(sol_0c_current_blm.05)
+plot(sol_0c_current_blm)
+```
+
+## Future Scenarios
+
+Applying same zero fishing cost problem to projected species richness under future climate scenarios.
+
+```{r Prioritizr problem: no fishing cost, total species richness (SSP 4.5 2050)}
+
+# Same problem set up as the current, but using feature stack with projected species richness based on SSP 4.5, 2050
+
+# No neighbor constraints
+p_0c_45_50 <- problem(x = zero_cost, features = features_45_50) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_45_50 <- solve(p_0c_45_50)
+
+plot(sol_0c_45_50)
+
+# 2 neighbor constraints
+p_0c_45_50_neigh <- problem(x = zero_cost, features = features_45_50) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_neighbor_constraints(2) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_45_50_neigh <- solve(p_0c_45_50_neigh)
+
+plot(sol_0c_45_50_neigh)
+
+```
+
+```{r Prioritizr problem: no fishing cost, total species richness (SSP 8.5 2050)}
+
+# Same problem set up as the current, but using feature stack with projected species richness based on SSP 8.5, 2050
+
+# No neighbor constraints
+p_0c_85_50 <- problem(x = zero_cost, features = features_85_50) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_85_50 <- solve(p_0c_85_50)
+
+plot(sol_0c_85_50)
+
+# 2 neighbor constraints
+p_0c_85_50_neigh <- problem(x = zero_cost, features = features_85_50) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_neighbor_constraints(2) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_85_50_neigh <- solve(p_0c_85_50_neigh)
+
+plot(sol_0c_85_50_neigh)
+
+```
+
+```{r Prioritizr problem: no fishing cost, total species richness (SSP 4.5 2100)}
+
+# Same problem set up as the current, but using feature stack with projected species richness based on SSP 4.5, 2100
+
+# No neighbor constraints
+p_0c_45_100 <- problem(x = zero_cost, features = features_45_100) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_45_100 <- solve(p_0c_45_100)
+
+plot(sol_0c_45_100)
+
+# 2 neighbor constraints
+p_0c_45_100_neigh <- problem(x = zero_cost, features = features_45_100) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_neighbor_constraints(2) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_45_100_neigh <- solve(p_0c_45_100_neigh)
+
+plot(sol_0c_45_100_neigh)
+
+```
+
+```{r Prioritizr problem: no fishing cost, total species richness (SSP 8.5 2100)}
+# Same problem set up as the current, but using feature stack with projected species richness based on SSP 8.5, 2100
+
+# No neighbor constraints
+p_0c_85_100 <- problem(x = zero_cost, features = features_85_100) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_85_100 <- solve(p_0c_85_100)
+
+plot(sol_0c_85_100)
+
+# 2 neighbor constraints
+p_0c_85_100_neigh <- problem(x = zero_cost, features = features_85_100) |>
+  add_min_set_objective() |>
+  add_relative_targets(0.3) |>
+  add_neighbor_constraints(2) |>
+  add_binary_decisions() |>
+  add_gurobi_solver(verbose=FALSE, numeric_focus = TRUE)
+
+sol_0c_85_100_neigh <- solve(p_0c_85_100_neigh)
+
+plot(sol_0c_85_100_neigh)
+```
+
+## Beautiful-er Plots
+
+```{r Beautifying current day solution maps}
+
+###### 1. Zero cost problem - current day, no neighbors
+plot(sol_0c_current)
+
+# First convert the solution to categorical so that ggplot treats them as discrete categories
+sol_0c_current_cat <- as.factor(sol_0c_current)
+levels(sol_0c_current_cat) <- data.frame(id = c(0,1), 
+                                         solution_status = c("Not Selected", "Selected"))
+
+# Then create ggplot
+sol_0c_current_plot <- ggplot() +
+  geom_spatraster(data=sol_0c_current_cat) +
+  scale_fill_manual(values = c("Not Selected" = "navy", "Selected" = "gold2"), 
+                    na.value = "transparent", 
+                    name = "Solution", 
+                    na.translate = FALSE) + 
+  labs(title = "Zero-Cost Base Solution", x = "Longitude", y="Latitude") +
+  theme_minimal()
+sol_0c_current_plot
+
+# Save ggplot
+ggsave(here("outputs/maps", "zero_cost_base_solution.png"), sol_0c_current_plot, dpi = 300,
+       height=6, width=8, unit="in")
+
+###### 2. Zero cost problem - current day, 2 neighbors
+# First convert the solution to categorical so that ggplot treats them as discrete categories
+sol_0c_current_neigh_cat <- as.factor(sol_0c_current_neigh)
+levels(sol_0c_current_neigh_cat) <- data.frame(id = c(0,1), 
+                                         solution_status = c("Not Selected", "Selected"))
+
+# Then create ggplot
+sol_0c_current_neigh_plot <- ggplot() +
+  geom_spatraster(data=sol_0c_current_neigh_cat) +
+  scale_fill_manual(values = c("Not Selected" = "navy", "Selected" = "gold2"), 
+                    na.value = "transparent", 
+                    name = "Solution", 
+                    na.translate = FALSE) + 
+  labs(title = "Zero-Cost Solution with 2-Neighbor Constraint", x = "Longitude", y="Latitude") +
+  theme_minimal()
+sol_0c_current_neigh_plot
+
+# Save ggplot
+ggsave(here("outputs/maps", "zero_cost_2neigh_solution.png"), sol_0c_current_neigh_plot, dpi = 300,
+       height=6, width=8, unit="in")
+
+##### 3. Zero cost problem - current day, 0.1 BLM 
+# First convert the solution to categorical so that ggplot treats them as discrete categories
+sol_0c_current_blm_cat <- as.factor(sol_0c_current_blm)
+levels(sol_0c_current_blm_cat) <- data.frame(id = c(0,1), 
+                                         solution_status = c("Not Selected", "Selected"))
+
+# Then create ggplot
+sol_0c_current_blm_plot <- ggplot() +
+  geom_spatraster(data=sol_0c_current_blm_cat) +
+  scale_fill_manual(values = c("Not Selected" = "navy", "Selected" = "gold2"), 
+                    na.value = "transparent", 
+                    name = "Solution", 
+                    na.translate = FALSE) + 
+  labs(title = "Zero-Cost Solution with 0.1 BLM", x = "Longitude", y="Latitude") +
+  theme_minimal()
+sol_0c_current_blm_plot
+
+# Save ggplot
+ggsave(here("outputs/maps", "zero_cost_0.1blm_solution.png"), sol_0c_current_blm_plot, dpi = 300,
+       height=6, width=8, unit="in")
+
+##### 4. Zero cost problem - current day, 0.05 BLM
+# First convert the solution to categorical so that ggplot treats them as discrete categories
+sol_0c_current_blm.05_cat <- as.factor(sol_0c_current_blm.05)
+levels(sol_0c_current_blm.05_cat) <- data.frame(id = c(0,1), 
+                                         solution_status = c("Not Selected", "Selected"))
+
+# Then create ggplot
+sol_0c_current_blm.05_plot <- ggplot() +
+  geom_spatraster(data=sol_0c_current_blm.05_cat) +
+  scale_fill_manual(values = c("Not Selected" = "navy", "Selected" = "gold2"), 
+                    na.value = "transparent", 
+                    name = "Solution", 
+                    na.translate = FALSE) + 
+  labs(title = "Zero-Cost Solution with 0.05 BLM", x = "Longitude", y="Latitude") +
+  theme_minimal()
+sol_0c_current_blm.05_plot
+
+# Save ggplot
+ggsave(here("outputs/maps", "zero_cost_0.05blm_solution.png"), sol_0c_current_blm.05_plot, dpi = 300,
+       height=6, width=8, unit="in")
+```
+
+```{r Making maps of current day base solution that show more geographic context}
+
+###### 1. Zero cost problem - current day, no neighbors
+# First pull in the country base maps as SpatVectors
+countries_sv <- ne_countries(country = c("United States of America", "Canada"), returnclass = "sv", scale="large") #return SpatVector in high-resolution to reduce blockiness
+
+# Crop countries to focus on study area & for faster rendering time (using a bigger ext than our study area just in case)
+countries_sv <- terra::crop(countries_sv, terra::ext(-180, -100, 25, 75))
+countries_bcalb <- terra::project(countries_sv, target_proj) # projecting into BC Albers
+
+# Pull in global eez lines, not just cropped to study area, crop to same area as countries, project
+eez_global <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  terra::crop(ext(-180, -100, 25, 75)) |>
+  project(target_proj)
+
+# Pull in seamount vector, same cropping & projecting
+seamount_points <- vect(here("clean_data", "seamount_locations_bcalb.shp")) |>
+  terra::crop(ext(-180, -100, 25, 75)) |>
+  project(target_proj)
+plot(seamount_points) # has no geometries?
+
+# Old code [used the eezs cropped to bbox]: eez_bcalb <- terra::project(eez, target_proj)
+
+# Define extent of study area bbox
+extent <- terra::ext(bbox_bcalb)
+
+# Build ggplot
+sol_0c_current_plot_geog <- ggplot() +
+  geom_spatraster(data=sol_0c_current_cat) +
+  scale_fill_manual(values = c("Not Selected" = "navy", "Selected" = "gold2"), 
+                    na.value = "transparent", 
+                    name = "Solution", 
+                    na.translate = FALSE) + 
+  geom_spatvector(data=eez_global, aes(color="EEZ Boundary"), fill=NA, linewidth = 0.6, key_glyph = "path") +
+  scale_color_manual(name=NULL, values=c("EEZ Boundary" = "red")) +
+  # geom_spatvector(data=bbox_densified, fill=NA, color="red", linetype="dashed")+
+  geom_spatvector(data=countries_bcalb, fill = "grey85", color="grey40")+
+  annotation_scale(location="tr", width_hint=0.2) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         height = unit(1, "cm"), width = unit(1, "cm"), 
+                         pad_x=unit(0.5, "in"), pad_y=unit(0.5, "in"), 
+                         style=north_arrow_orienteering()) +
+  labs(title = "Zero-Cost Base Solution", x = "Longitude", y="Latitude") +
+  coord_sf(xlim=c(extent$xmin-100000, extent$xmax+800000), ylim=c(extent$ymin-100000, extent$ymax+750000), 
+           crs=target_proj, default_crs = target_proj, expand = FALSE) +
+  theme_minimal()
+sol_0c_current_plot_geog
+
+# Study area extent: limits <- c(-150, -120, 40, 62)
+
+# Save ggplot
+ggsave(here("outputs/maps", "zero_cost_base_solution_geog.png"), sol_0c_current_plot_geog, dpi = 300,
+       height=6, width=8, unit="in")
+```
+
+```{r Mapping current day + 0.1 BLM solution with more geographic context}
+# Build ggplot
+sol_0c_current_0.1blm_plot_geog <- ggplot() +
+  geom_spatraster(data=sol_0c_current_blm_cat) +
+  scale_fill_manual(values = c("Not Selected" = "navy", "Selected" = "gold2"), 
+                    na.value = "transparent", 
+                    name = "Solution", 
+                    na.translate = FALSE) + 
+  geom_spatvector(data=eez_global, aes(color="EEZ Boundary"), fill=NA, linewidth = 0.6, key_glyph = "path") +
+  scale_color_manual(name=NULL, values=c("EEZ Boundary" = "red")) +
+  # geom_spatvector(data=bbox_densified, fill=NA, color="red", linetype="dashed")+
+  geom_spatvector(data=countries_bcalb, fill = "grey85", color="grey40")+
+  annotation_scale(location="tr", width_hint=0.2) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         height = unit(1, "cm"), width = unit(1, "cm"), 
+                         pad_x=unit(0.5, "in"), pad_y=unit(0.5, "in"), 
+                         style=north_arrow_orienteering()) +
+  labs(title = "Zero-Cost Solution with 0.1 BLM", x = "Longitude", y="Latitude") +
+  coord_sf(xlim=c(extent$xmin-100000, extent$xmax+800000), ylim=c(extent$ymin-100000, extent$ymax+750000), 
+           crs=target_proj, default_crs = target_proj, expand = FALSE) +
+  theme_minimal()
+sol_0c_current_0.1blm_plot_geog
+
+# Study area extent: limits <- c(-150, -120, 40, 62)
+
+# Save ggplot
+ggsave(here("outputs/maps", "zero_cost_0.1blm_solution_geog.png"), sol_0c_current_0.1blm_plot_geog, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
