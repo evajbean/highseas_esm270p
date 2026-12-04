@@ -55,8 +55,25 @@ na <- ne_countries(scale="large", country=c("Canada", "United States of America"
 
 na_bcalb <- project(na, target_proj)
 
-eez_polygon <- vect(here("clean_data", "eez_v12_polygon_newstudy.shp"))
+eez_polygon <- here("clean_data", "eez_v12_polygon_newstudy.shp")
 
+if (file.exists(eez_polygon)){
+  eez_polygon <- vect(eez_polygon)
+  
+  print("File exists and was loaded")
+  
+} else {# load and clean necessary shapefiles first:
+
+
+eez_polygon <- vect(here("source_data", "eez_v12.shp"))|>
+  crop(bbox)|>
+  mask(bbox)
+
+writeVector(eez_polygon, here("clean_data", "eez_v12_polygon_newstudy.shp"), overwrite=TRUE)
+
+print("File didn't exist and was created")
+
+}
 
 # Step 3: create polygon of study bounding box that only includes ocean -------
 
