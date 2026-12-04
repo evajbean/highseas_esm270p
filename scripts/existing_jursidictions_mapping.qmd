@@ -50,6 +50,14 @@ limits_sf <- vect(limits_sf)
 
 Step 2: load files
 ```{r load necessary files}
+
+# setting ocean file path:
+
+d <- file.path(tempdir(), "ocean")
+unzip(f, exdir = d)
+
+########################################
+
 countries <- c("Canada", "United States of America")
 na_large <- ne_countries(scale=10L, continent = "North America", returnclass = "sv")
 
@@ -61,7 +69,7 @@ na_bbox <- st_bbox(na_sf)
 na <- na_large |> 
    crop(limits)
 
-ocean_lg <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")
+ocean_lg <- vect(file.path(d, "ne_10m_ocean.shp"))
 
 ocean <- ocean_lg|>
   crop(limits)
