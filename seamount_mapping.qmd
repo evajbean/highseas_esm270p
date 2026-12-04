@@ -1,0 +1,168 @@
+---
+title: "Mapping Features"
+format: html
+editor: source
+---
+
+```{r library}
+#| message: false
+#| warning: false
+
+library(sf)
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(here)
+library(janitor)
+library(tidyverse)
+library(stringr)
+library(prioritizr)
+library(gurobi)
+library(patchwork)
+library(collapse)
+library(data.table)
+library(R.utils)
+library(tidyterra)
+library(job)
+library(ggnewscale)
+library(gt)
+library(ggspatial)
+library(rnaturalearthhires)
+library(paletteer)
+library(RColorBrewer)
+library(tmap)
+```
+
+Step 1: set colors and limits
+```{r setting colors}
+
+shallow <- "#C6DBEF"
+middle <- "#6BAED6"
+deep <- "#08519C"
+abyss <- "#D9D9D9"
+
+outside <- "#969696"
+
+land <- "#FFFFFF"
+boundary_col <- "#252525"
+
+
+limits<- c(-160, -120, 36, 62)
+```
+
+
+```{r loading layers}
+
+countries <- c("Canada", "United States of America")
+na <- ne_countries(scale=10L, country = countries, returnclass = "sv")|>
+  crop(limits)
+ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+  crop(limits)
+
+eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  crop(limits)
+  
+area <- vect(here("clean_data","studyarea_final_outside_eez.shp"))
+seamounts <- read_csv(here("clean_data", "seamount_locations_classified.csv"))
+
+cobb <- vect(here("clean_data", "cobb_seamount_wgs.shp"))
+
+seamounts_vect <- vect(seamounts, geom=c("X", "Y"), crs="EPSG:4326")
+
+seamounts_in <- seamounts_vect |>
+  crop(area)
+
+seamount_out <- seamounts_vect |>
+  mask(area, inverse=TRUE)
+
+classes <- c("shallow", "middle", "deep")
+
+seamount_points <- lapply(classes, function(cl){
+  sm <- seamounts|> 
+    filter(class==cl)|>
+    vect(geom=c("X", "Y"), crs="EPSG:4326")|>
+    crop(area)
+
+})
+names(seamount_points) <- classes
+
+
+shallow_sm <- seamount_points[["shallow"]]
+middle_sm <- seamount_points[["middle"]]
+deep_sm <- seamount_points[["deep"]]
+
+zoom_lims <- c(xmin=-132,xmax=-130, ymin=46,ymax=48)
+
+zoom_bbox <- st_bbox(zoom_lims, crs="EPSG:4326")|>
+  st_as_sfc()
+```
+
+
+1. Seamount Distribution within Area
+```{r seamount mapping}
+
+seamount_map <- ggplot()+
+  geom_spatvector(data=ocean, fill=abyss, color=NA)+
+  geom_spatvector(data=na, fill=land, color=NA)+
+  geom_spatvector(data=deep_sm, aes(color="Deep Peaks (deeper than 1500m)"), shape=19, size=0.5, key_glyph="point")+
+  geom_spatvector(data=middle_sm, aes(color="Middle Peaks (between 1500m and 200m)"), shape=19, size=0.5, key_glyph="point")+
+  geom_spatvector(data=shallow_sm, aes(color="Shallow Peaks (200m and shallower)"), shape=19, size=0.5, key_glyph="point")+
+  scale_color_manual(name="Seamounts (Yesson, et al., 2021)", values=c("Deep Peaks (deeper than 1500m)"= deep, "Middle Peaks (between 1500m and 200m)"=middle, "Shallow Peaks (200m and shallower)"=shallow), breaks=c("Shallow Peaks (200m and shallower)", "Middle Peaks (between 1500m and 200m)", "Deep Peaks (deeper than 1500m)"))+
+  new_scale_color()+
+  geom_spatvector(data=seamount_out, color=outside, shape=21, size=0.5)+
+  geom_spatvector(data=eez, aes(linetype="EEZ"), fill=NA, color=boundary_col, linewidth=0.5)+
+  geom_spatvector(data=area, aes(linetype="Study Area"), color=boundary_col, fill=NA)+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area"))+
+  coord_sf(xlim = c(-153, -120), ylim = c(38, 62), expand = FALSE)+
+   annotation_north_arrow(location="tr", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(0.5, "cm"))+
+  annotation_scale(location="br")+
+theme_bw()
+  
+seamount_map
+
+ggsave(here("outputs/maps/seamount_locations_bypeakdepth.png"), seamount_map)
+
+```
+----- Following maps not included in report, but give context -------------
+ 1. Adding zoom in box to high density shallow seamount area
+```{r zoom figure}
+
+seamount_zoomin <- seamount_map+
+  geom_sf(data=zoom_bbox, color="red", fill=NA, linewidth=0.4)+
+   coord_sf(xlim = c(-153, -120), ylim = c(38, 62), expand = FALSE)+
+  theme_bw()
+
+seamount_zoomin
+
+ggsave(here("outputs/maps/seamount_locations_bypeakdepth_withzoominbox.png"), seamount_zoomin)
+```
+2. Zoomed in on just high density shallow seamount area
+```{r just shallow}
+
+shallow_sm_map <- ggplot()+
+  geom_spatvector(data=ocean, fill=abyss, color=NA)+
+  geom_spatvector(data=middle_sm, color=land, shape=21, size=0.1)+
+  geom_spatvector(data=deep_sm, color=land, shape=21, size=0.1)+
+  geom_spatvector(data=shallow_sm, aes(color="Other Shallow Peaks (200m and shallower)"), shape=19, size=0.5, key_glyph="point")+
+  geom_spatvector(data=cobb, aes(color="Cobb Seamount"), shape=21, size=0.5, key_glyph="point")+
+  scale_color_manual(name="Shallow Seamounts", values=c("Other Shallow Peaks (200m and shallower)"=middle, "Cobb Seamount"="red"), breaks=c("Other Shallow Peaks (200m and shallower)", "Cobb Seamount"), guide=guide_legend(order=1))+
+  new_scale_color()+
+  geom_spatvector(data=eez, aes(linetype="EEZ"), fill=NA, color=boundary_col, linewidth=0.5)+
+  geom_spatvector(data=area, aes(linetype="Study Area"), color=boundary_col, fill=NA)+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area"), guide=guide_legend(order=2))+
+  coord_sf(xlim = c(-132, -130), ylim = c(46, 47.5), expand = FALSE)+
+   annotation_north_arrow(location="tr", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(0.5, "cm"))+
+  annotation_scale(location="br")+
+theme_bw()
+
+
+shallow_sm_map
+
+ggsave(here("outputs/maps/shallowseamounts_zoomed.png"), shallow_sm_map)
+```

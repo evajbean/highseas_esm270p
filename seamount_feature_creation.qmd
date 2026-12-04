@@ -1,0 +1,228 @@
+---
+title: "Seamount/Hydrothermal Vent Raster Creation"
+author: "Eva Juengling Bean"
+format: html
+editor: source
+---
+
+```{r load libraries}
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(here)
+library(janitor)
+library(arrow)
+library(sf)
+library(terra)
+library(collapse)
+library(ggplot2)
+```
+
+Seamount Locations
+## Yesson, et al. 2021
+# Global seamount and knoll locations from gridded bathymetry, sounding, and satellite-gravity data
+Data Citation: Yesson, C., Clark, M. R., Taylor, M. L., & Rogers, A. D. (2011). The global distribution of seamounts based on 30 arc seconds bathymetry data. Deep Sea Research Part I: Oceanographic Research Papers, 58(4), 442–453. https://doi.org/10.1016/j.dsr.2011.02.004
+
+Step 1: pull data, set limits and create templates (in both projections)
+
+# Projections: WGS 84 (EPSG:4326); BC Albers Equal Area (EPSG:3005)
+
+```{r pulling yesson shapefiles}
+target_proj <- "EPSG:3005"
+
+# read in shapefiles from source_data folder
+seamount_peaks_global <- vect(here("source_data", "YessonEtAl2019-Seamounts-V2.shp"))
+
+seamount_peaks_global_bcalb <- seamount_peaks_global|>
+  project(target_proj)
+
+study_bbox <- vect(here("clean_data", "studyarea_final.shp"))
+# bounding box chosen based on GFW data extraction extent; will likely be cropped further for the sake of prioritizr analysis but for now good enough
+
+limits <- c(-150, -120, 40, 62)
+
+bbox_rast <- rast(study_bbox, ext=ext(limits), res=0.05, crs="EPSG:4326")
+
+bbox_rast
+
+bbox_rast_bcalb <- bbox_rast|>
+  project(target_proj)
+
+bbox_rast_bcalb
+```
+
+Step 2a: create raster in both projections of unclassified seamount locations
+```{r create unclassified seamount raster}
+
+# 1. crop point dataset to bounding box
+
+# WGS 84:
+seamounts_cropped <- crop(seamount_peaks_global, ext(bbox_rast))
+
+seamounts_cropped
+
+# writeVector(seamounts_cropped, here("clean_data/seamount_locations_wgs.shp"), overwrite=TRUE)
+
+# BC Albers
+seamounts_bcalb <- seamounts_cropped|>
+  project(target_proj)
+
+seamounts_bcalb
+
+# writeVector(seamounts_bcalb, here("clean_data/seamount_locations_bcalb.shp"), overwrite=TRUE)
+
+# 2. Rasterize
+
+# WGS 84:
+seamounts_rast <- rasterize(seamounts_cropped, bbox_rast, fun="length", background=0)
+names(seamounts_rast) <- "seamounts"
+
+# writeRaster(seamounts_rast, here("outputs/seamounts_unclassified_wgs.tif"), overwrite=TRUE)
+
+# BC Albers
+seamounts_rast_bcalb <- rasterize(seamounts_bcalb, project(bbox_rast, target_proj), fun="length", background=0)
+names(seamounts_rast_bcalb) <- "seamounts"
+
+# writeRaster(seamounts_rast_bcalb, here("outputs/seamounts_unclassified_bcalb.tif"), overwrite=TRUE)
+
+# Check and make sure totals are the same
+seamounts_rast
+seamounts_rast_bcalb
+
+global(seamounts_rast_bcalb, "sum", na.rm=TRUE)[[1]]
+global(seamounts_rast, "sum", na.rm=TRUE)[[1]]
+```
+
+
+```{r classifying seamounts}
+# 1. create a dataframe that splits into 3 depth classifications per Yesson et al., 2021
+
+seamounts_df <- as.data.frame(seamounts_cropped)|>
+  mutate(class = case_when(
+    Depth >= (-200) ~ "shallow",
+    Depth < (-200) & Depth >= (-1500) ~ "middle",
+    Depth < (-1500) ~ "deep"
+  ))
+
+seamounts_df
+
+write_csv(seamounts_df,here("clean_data", "seamount_locations_classified.csv"))
+# st_write(seamount_peaks_studyarea, here("clean_data/classified_seamounts.shp"))
+
+# splitting seamount shapefile into a list of vectors grouped by classification --> yields a list of 3 spatial vectors, one for shallow seamounts, one for middle, and one for deep (classifications according to Yesson et al. [see above])
+seamount_vector <- split(vect(seamounts_df, geom=c("X","Y")), seamounts_df$class)
+
+for (i in seq_along(seamount_vector)){
+  crs(seamount_vector[[i]]) <- "EPSG:4326"
+}
+
+seamount_vector_bcalb <- lapply(seamount_vector, function(vect){
+  project(vect, target_proj)
+})
+```
+
+
+```{r creating reference raster grid}
+
+# creating a raster list to be turned into a multi-layer raster for each classification of seamount. lapply applies the function outlined below to each specific name in a vector. Function rasterizes the shapefiles of each classification (found in grouped vector) using the dummy raster as a template. Fun="length" adds the number of points found in a cell together to yield each cell's value. Background=0 sets cells where there are no points a value of 0 instead of NA.  
+
+classes <- c("shallow", "middle", "deep")
+
+rastlist_seamount <- lapply(classes, FUN=function(classification){
+  class_layer <- rasterize(seamount_vector[[classification]], bbox_rast, fun="length", background=0)
+  names(class_layer) <- classification
+  return(class_layer)
+}) 
+
+classified_seamount_rastlyr_wgs <- rast(rastlist_seamount)
+
+# turns raster list into a multi-layer raster to be saved as one (slightly larger, but more efficient) file in our outputs
+
+rastlist_seamount_bcalb <- lapply(classes, FUN=function(classification){
+  class_layer <- rasterize(seamount_vector_bcalb[[classification]], project(bbox_rast, target_proj), fun="length", background=0)
+  names(class_layer) <- classification
+  return(class_layer)
+}) 
+
+classified_seamount_rastlyr_bcalb <- rast(rastlist_seamount_bcalb)
+
+classified_seamount_rastlyr_bcalb
+
+global(classified_seamount_rastlyr_bcalb, "sum", na.rm=TRUE)[[1]]
+
+writeRaster(classified_seamount_rastlyr_bcalb, here("outputs/seamounts_classified_bcalbers.tif"), overwrite=TRUE)
+
+writeRaster(classified_seamount_rastlyr_wgs, here("outputs/seamounts_classified_wgs.tif"), overwrite=TRUE)
+```
+
+
+Hydrothermal Vent Locations
+## InterRidge
+# Hydrothermal vent locations sourced from open literature and synthesized by Beaulieu, et al.
+Data Citation: Beaulieu, Stace E; Szafrański, Kamil M (2020): InterRidge Global Database of Active Submarine Hydrothermal Vent Fields Version 3.4 [dataset]. PANGAEA, https://doi.org/10.1594/PANGAEA.917894
+
+```{r hydrothermal vent raster clipping}
+
+global_vent_df <- read_csv(here("source_data", "vent_fields_all_20200325cleansorted.csv"))
+
+jdf_vents <- global_vent_df |>
+  clean_names()|>
+  filter(region=="JdF Ridge" & national_jurisdiction=="high seas")|>
+  filter(!str_detect(name_id, "Seamount")) # filter out seamounts so that they're not double counted with seamount raster
+
+# write_csv(jdf_vents, here("clean_data/clean_jdf_vents.csv"))
+
+vect_jdf_wgs <- vect(jdf_vents, geom=c("longitude", "latitude"), crs="EPSG:4326") 
+
+vect_jdf_bcalb <- vect_jdf_wgs|>
+  project(target_proj)
+
+rast_jdf_wgs <- rasterize(vect_jdf_wgs, bbox_rast, fun="length", background=0)
+names(rast_jdf_wgs) <- "vents"
+
+rast_jdf_wgs
+
+rast_jdf_bcalb <- rasterize(vect_jdf_bcalb, project(bbox_rast, target_proj), fun="length", background=0)
+names(rast_jdf_bcalb) <- "vents"
+
+rast_jdf_bcalb
+
+global(rast_jdf_wgs, "sum", na.rm=TRUE)[[1]]
+
+global(rast_jdf_bcalb, "sum", na.rm=TRUE)[[1]]
+
+writeRaster(rast_jdf_bcalb, here("outputs/juandefuca_ventsonly_bcalbers.tif"), overwrite=TRUE)
+writeRaster(rast_jdf_wgs, here("outputs/juandefuca_ventsonly.tif"), overwrite=TRUE)
+```
+
+
+----------- NOT INCLUDED IN CP ANALYSIS ----------------------------------------
+# potential that Yesson excludes Cobb in analysis -- scrape Cobb location from ROV surveys to check; DuPreez 2012
+
+Citation: Du Preez, C., Curtis, J.M.R., Davies, S.C., Clarke, M.E., and Fruh, E.L. 2015.
+Cobb Seamount species inventory. Can. Tech. Rep. Fish. Aquat. Sci.
+3122: viii + 108 p.
+
+```{r Cobb specific}
+cobb_rov <- read_csv(here("source_data", "CobbROVPhoto_Data.csv"))
+
+cobb_peak <- cobb_rov |>
+  clean_names()|>
+  filter(transect=="DFO_6")|> # specific transect on seamount peak -- Figure 3 of paper
+  select(longitude, latitude, depth)|>
+  filter(depth==min(depth))|>
+  unique()
+
+cobb_peak_vect <- vect(cobb_peak)
+
+writeVector(cobb_peak_vect, here("clean_data", "cobb_seamount_wgs.shp"))
+
+cobb_bcalb <- cobb_peak_vect|>
+  project(target_proj)
+
+writeVector(cobb_bcalb, here("clean_data", "cobb_seamount_bcalb.shp"))
+
+plot(cobb_peak_vect)
+
+```

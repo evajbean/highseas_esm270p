@@ -1,0 +1,165 @@
+---
+title: "General Study Area Mapping and Setting Bounding Boxes"
+author: "Eva Juengling Bean"
+format: html
+editor: source
+---
+
+
+----- THIS SCRIPT JUST PRELIMINARY FOR CLIENT CONFIRMATION --------------------
+------------------ NOT USED IN ANY ANALYSIS -----------------------------------
+
+```{r load libraries}
+#| message: false
+#| warnings: false
+
+library(tidyverse)
+library(sf)
+library(terra)
+library(here)
+library(rnaturalearth)
+library(ggplot2)
+library(patchwork)
+library(tidyterra)
+```
+
+```{r extract shapefile data}
+countries <- c("Canada", "United States of America")
+studyarea <- read_sf(here("source_data", "biodiverseas_studyarea_coarse.shp"))
+na <- ne_countries(country = countries) 
+
+studyarea_map <- ggplot() +
+  geom_sf(data=na)+
+  geom_sf(data=studyarea, linetype="dashed", color="black", fill=NA)+
+  theme_bw()
+# still need to add to this
+
+
+studyarea_map
+
+```
+```{r aquax projection exploration}
+# pulls all raster files stored in outputs folder into a list
+raster_files <- list.files(path=here("outputs"), pattern="\\.tif", full.names=TRUE)
+
+# extracts output list into a new list in the R workspace
+raster_list <- list()
+
+for (i in 1:length(raster_files)) {
+  raster_list[[i]] <- rast(raster_files[i])
+}
+
+#separate them out
+current_spp_richness <- raster_list[[5]]
+rcp85_2100_richness <- raster_list[[4]]
+rcp_85_2050_richness <- raster_list[[3]]
+rcp45_2100_richness <- raster_list[[2]]
+rcp45_2050_richness <- raster_list[[1]]
+
+```
+
+```{r setting bounding box for gfw data extraction}
+
+#| message: false
+
+# read in shapefile
+coarse_studyarea <- read_sf(here("source_data", "biodiverseas_studyarea_coarse.shp"))
+
+study_bbox <- st_bbox(coarse_studyarea) # set bounding box of studyarea
+
+# pull country shapefiles for mapping and potentially to pull for bounding box below
+canada_sf <- ne_countries(country="Canada")
+usa_sf <- ne_countries(country="United States of America")
+
+# set two bounding boxes (Canada ended up not being necessary)
+canada_bbox <- st_bbox(canada_sf)
+usa_bbox <- st_bbox(usa_sf)
+
+# set bounding box coordinates, creating physical bounding box, and turn bbox to shapefile
+# 2 options:
+gfw_bbox_coords_small <- c(xmin=-160, xmax=-120, ymin=study_bbox[["ymin"]]-2.5, ymax=study_bbox[["ymax"]]+5) 
+gfw_bbox_coords_big <- c(xmin=usa_bbox[["xmin"]]+5, xmax=-120, ymin=study_bbox[["ymin"]]-2.5, ymax=study_bbox[["ymax"]]+5)
+# xmin determined from minimum usa bounding box (to account for Alaskan island chain in bbox); 
+# xmax eyeballed from map above (120 degrees covered all of our relevant coastline with a little bit of extra; makes sure you get all the values in there); 
+# ymin and ymax -/+ 5 degrees covers all northern coastlines and then some. Overview I used to define aquax data pulling as well (maintains latitudal consistency).
+
+gfw_bbox_small <- st_bbox(gfw_bbox_coords_small, crs=crs(coarse_studyarea))
+gfw_bbox_big <- st_bbox(gfw_bbox_coords_big, crs=crs(coarse_studyarea))
+
+gfw_bbox_sf_small <- st_as_sfc(gfw_bbox_small)
+gfw_bbox_sf_big <- st_as_sfc(gfw_bbox_big)
+
+# test: map and see if what I made covers the space I want
+
+gfw_bbox_smallmap <- ggplot() +
+  geom_sf(data=na)+
+  geom_sf(data=studyarea, linetype="dashed", color="black", fill=NA)+
+  geom_sf(data=gfw_bbox_sf_small, color="red", fill=NA)+
+  theme_bw()
+
+gfw_bbox_bigmap <- ggplot() +
+  geom_sf(data=na)+
+  geom_sf(data=studyarea, linetype="dashed", color="black", fill=NA)+
+  geom_sf(data=gfw_bbox_sf_big, color="red", fill=NA)+
+  theme_bw()
+
+gfw_bbox_smallmap
+# save to send to Gavin
+
+write_sf(gfw_bbox_sf_small, here("outputs/gfwbbox_sm.shp"))
+write_sf(gfw_bbox_sf_big, here("outputs/gfwbbox_lg.shp"))
+```
+
+```{r creating new study area}
+bbox <- read_sf(here("clean_data", "gfwbbox_sm.shp"))
+
+fao_67 <- read_sf(here("source_data/fao_67", "fao.shp"))
+iattc <- read_sf(here("source_data/iattc", "RFB_IATTC.shp"))
+eez_bbox <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  crop(bbox)
+
+
+
+fao_bbox <- st_bbox(fao_67)
+iattc_bbox <- st_bbox(iattc)
+bb_bbox <- st_bbox(bbox)
+
+fao_bbox
+iattc_bbox
+
+study_coords <- c(xmax=bb_bbox[["xmax"]], xmin=iattc_bbox[["xmin"]], ymax=62, ymin=fao_bbox[["ymin"]])
+
+new_study_bbox <- st_bbox(study_coords, crs="EPSG:4326")
+
+new_study_sf <- st_as_sfc(new_study_bbox)
+
+new_study <- new_study_sf|>
+  vect()
+
+new_study
+
+eez_vect <- eez_bbox|>
+  crop(new_study)
+
+eez <- eez_vect|>
+  st_as_sf()
+
+# save eez lines
+writeVector(eez_vect, here("clean_data", "eez_lines_newstudy.shp"))
+
+# save
+
+writeVector(new_study, here("clean_data", "studyarea_final.shp"))
+
+# plot 
+
+new_study_map <- ggplot() +
+  geom_sf(data=na)+
+  geom_sf(data=new_study_sf, color="red", fill=NA)+
+  geom_sf(data=eez, color="black", linetype="dashed", linewidth=0.2)+
+  coord_sf(xlim=c(-170,-100), ylim=c(30,75))+
+  theme_bw()
+
+new_study_map
+
+```

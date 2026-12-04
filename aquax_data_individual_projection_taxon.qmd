@@ -1,0 +1,228 @@
+---
+title: "Biodiverseas gp aquax data access"
+author: "Eva Juengling Bean"
+format: html
+editor: source
+---
+
+```{r load libraries}
+#| message: false
+#| warning: false
+
+
+library(tidyverse)
+library(here)
+library(arrow)
+library(collapse)
+library(terra)
+library(cowplot)
+library(usethis)
+library(sf)
+library(duckdb)
+```
+
+## Script for data sourcing from Casey O'Hara at NCEAS
+
+```{r source metadata}
+#| messages: false
+
+source(here("common_fxns.R"))
+
+aquax_meta <- get_aquax_meta()|>
+  filter(sdm =="SDM")
+
+```
+
+Goal: Create a presence/absence map for each species, clipped to the study area
+
+Steps: 1. Define chosen scenarios 2. use xy_to_cell_id function to determine cellids for get_sdm function a. inputs: latitudinal range of study area b. outputs: dataframe of cell ids 3. use calc_cellrange to get usable range to pull data (xy_to_cell_id cells truncates without covering entire study area) -- see notes in chunk 4. run get_sdm using aquax_meta (aphia_id), established scenarios, and cellids (WARNING: takes \~20min) a. make sure to apply_thresh = TRUE to have output reflect presence/absence 5. Group outputs by cell_id, convert to xy coordinates, and add present species to yield spp richness rasters
+
+```{r get bounding box and define cellid}
+
+study_area <- read_sf(here("source_data", "biodiverseas_studyarea_coarse.shp"))
+
+study_bbox_df <- data.frame(x=c(unname(st_bbox(study_area)["xmax"]), unname(st_bbox(study_area)["xmin"])), 
+                            y=c(unname(st_bbox(study_area)["ymax"]), unname(st_bbox(study_area)["ymin"])))
+
+study_cells_maxmin <- xy_to_cell_id(study_bbox_df, x_col="x", y_col = "y")
+
+# cellrange <- c(min(study_cells_maxmin), max(study_cells_maxmin))
+  
+ ymax <- max(study_bbox_df$y)
+ ymin <- min(study_bbox_df$y)
+
+ yslice_w <- ceiling((ymax - ymin)) # yslice is the width of the slice for cell ranges in degrees (range of the max/min latitude values from bbox); buffer by 0.5 degrees on either side just in case -- will clip further anyway
+
+# i pulls specific slice; yrange in degrees = 90-c(i-1,i)* yslice_w, so moving that equation around gives you 2 unique equations:
+# 1: i = (90-ymax)/yslice_w +1
+# 2: i = (90-ymin)/yslice_w
+# floor and ceiling commands round result up/down to give a whole integer
+
+ i_top <- floor((90 - ymax) / yslice_w)+1
+ i_bottom <- ceiling((90 - ymin) / yslice_w)    # need to make more slices to improve scope of raster
+
+ cellrange <- c(calc_cellrange(i_top, yslice_w) [1], calc_cellrange(i_bottom, yslice_w) [2])
+# check: result contains the cells calculated for bottom left/top right corners of our bounding box (see xy_to_cell_id solution)
+```
+
+```{r set scenarios and pull data}
+# ran successfully 10/13 -- pull time: 17 min.
+
+# set variables
+scenario <- c("current", "rcp45_2050", "rcp85_2050", "rcp45_2100", "rcp85_2100")
+aphia_id <- aquax_meta$aphia_id |>
+  unique()
+
+# get sdms THIS TAKES A WHILE! BE PATIENT (last run: 17 min.)
+sdm_df <- get_sdm(aphia_id = aphia_id,  scenario = scenario, cellrange = cellrange, apply_thresh = TRUE) 
+
+```
+
+```{r create species richness dataframe for all scenarios}
+
+# sdm_df <- read_csv(here("outputs", "sdm_df.csv"))
+
+spp_richness_df_all <- sdm_df |>
+  fgroup_by(cell_id) |> # collapse package uses f- prefix (more efficient for large data than tidyverse)
+  fsummarize(n_spp_current=fsum(current, na.rm=TRUE), n_spp_45_50=fsum(rcp45_2050, na.rm=TRUE), n_spp_85_50=fsum(rcp85_2050),
+             n_spp_45_100=fsum(rcp45_2100, na.rm = TRUE), n_spp_85_100=fsum(rcp85_2100, na.rm=TRUE))
+
+### check: do the corner cells of our study area exist?
+
+matching_data <- spp_richness_df_all |>
+  filter(cell_id == max(study_cells_maxmin) | cell_id == min(study_cells_maxmin))
+
+# min value cell doesn't exist, but bounding box is larger than the extent of our study area 
+# --> min value corresponds to NE corner; could realistically be over land oops!
+
+spp_richness_all_latlong <- cell_id_to_xy(spp_richness_df_all, cell_id_col = "cell_id")
+```
+
+```{r create rasters}
+
+sm_bbox_wgs <- vect(here("clean_data","gfwbbox_sm.shp"))
+sm_bbox_bcalb <- project(sm_bbox_wgs, "EPSG:3005")
+
+extent <- as.vector(ext(sm_bbox_wgs))
+
+all_rasts <- spp_richness_all_latlong |>
+  select(x,y,starts_with("n_spp"))|>
+  rast(type="xyz", crs="EPSG:4326") |>
+  crop(y=sm_bbox_wgs)|>
+  project(y="EPSG:3005", res=5000, method="near")
+
+all_rasts
+
+plot(all_rasts)
+# writeRaster(all_rasts, here("outputs/cropped_aquax_multilyr_bcalb.tif"))
+
+################# create WGS base raster #####################################
+
+base_raster <- rast(ext(min(spp_richness_all_latlong$x), max(spp_richness_all_latlong$x), floor(ymin-5), ceiling(ymax+5)), resolution=0.05, crs = "epsg:4326")
+
+########################################################################
+
+# test that projection worked
+richness_current_r <- spp_richness_df_all |>
+  select(cell_id, n_spp_current)|>
+  cell_id_to_xy(drop = TRUE)|>
+  rast(ext=ext(base_raster), crs=crs(base_raster)) |>
+  crop(y=sm_bbox_wgs)
+
+richness_current_r
+
+plot(richness_current_r)
+
+# it did! yay!
+# also need to write raster stack in WGS84 just for visualization ease
+
+rasts_wgs <- spp_richness_df_all |>
+  cell_id_to_xy(drop = TRUE)|>
+  rast(ext=ext(base_raster), crs=crs(base_raster)) |>
+  crop(y=sm_bbox_wgs)
+
+rasts_wgs
+
+writeRaster(rasts_wgs, here("outputs/cropped_aquax_multilyr_wgs.tif"))
+```
+
+Above created rasters for basic species richness (hotspots); causing trouble with later analysis Try to create taxon-specific rasters to see if this improves analysis
+
+```{r meta and taxa}
+
+# run meta and bounding box chunks first! #
+
+file.symlink("/home/ejuenglingbean/biodiverseas/chi_shifts/_data",
+             "/home/ejuenglingbean/biodiverseas/_data")
+
+
+sm_bbox_wgs <- vect(here("clean_data","gfwbbox_sm.shp"))
+########### base raster ##################
+
+ref <- rast(ext=ext(sm_bbox_bcalb), res=5000, crs="EPSG:3005")
+
+#############################################
+
+######## from taxon data from O'Hara 2024 and scripts from Casey O'Hara (with permission)
+
+spp_id_tx_df <- get_spp_vuln()|>
+  select(aphia_id, taxon)|>
+  distinct()
+
+spp_tx_df <- aquax_meta |> 
+  left_join(spp_id_tx_df, by = 'aphia_id') |>
+  mutate(taxon = ifelse(is.na(taxon), 'other_inverts', taxon)) |>
+  select(aphia_id, taxon) |>
+  distinct()
+
+scenario <- c("current", "rcp45_2050", "rcp85_2050", "rcp45_2100", "rcp85_2100")
+
+taxon_vec <- spp_tx_df$taxon |> unique() |> sort()
+
+out_fstem <- here::here('outputs/taxon_richness/tx_richness_%s.tif') 
+dir.create(dirname(out_fstem), showWarnings = FALSE, recursive = TRUE)
+
+
+for (tx in taxon_vec){
+  
+   
+  out_f <- sprintf(out_fstem, tx)
+  if(file.exists(out_f)) next()
+
+  message(paste0('Creating ', basename(out_f), '\n')) # thanks, Casey!
+  
+  tx_df <- spp_tx_df |>
+    filter(taxon==tx)
+  
+  sdm_tx_df <- get_sdm(aphia_id = tx_df$aphia_id|>unique(),
+                    scenario=scenario, cellrange = cellrange)
+  
+ tx_richness_df <- sdm_tx_df |> 
+   fgroup_by(cell_id) |> # collapse package uses f- prefix (more efficient for large data than tidyverse)
+  fsummarize(n_spp_current=fsum(current, na.rm=TRUE), n_spp_45_50=fsum(rcp45_2050, na.rm=TRUE), n_spp_85_50=fsum(rcp85_2050),
+             n_spp_45_100=fsum(rcp45_2100, na.rm = TRUE), n_spp_85_100=fsum(rcp85_2100, na.rm=TRUE))
+ 
+ tx_richness_latlong <- cell_id_to_xy(tx_richness_df, cell_id_col = "cell_id")
+ 
+ tx_rast_allscens <- tx_richness_latlong |>
+  select(x,y,starts_with("n_spp"))|>
+  rast(type="xyz", crs="EPSG:4326") |>
+  crop(y=sm_bbox_wgs)|>
+  project(y="EPSG:3005", res=5000, method="near")
+ 
+ writeRaster(tx_rast_allscens, out_f)
+}
+
+
+
+```
+
+```{r check it}
+
+tx_list <- list.files(here("outputs/taxon_richness"), pattern="^tx_richness.*\\.tif$", full.names=TRUE)
+
+tx_rasts <- rast(tx_list[[1]])
+
+plot(tx_rasts)
+
+```

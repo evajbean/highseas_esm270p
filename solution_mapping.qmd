@@ -1,0 +1,143 @@
+---
+title: "solution_mapping"
+format: html
+---
+
+```{r load libraries}
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(rnaturalearthhires)
+library(paletteer)
+library(RColorBrewer)
+library(here)
+library(janitor)
+library(ggplot2)
+library(ggpattern)
+library(ggspatial)
+library(ggnewscale)
+
+```
+
+```{r set colors and background features}
+target_proj <- "EPSG:3005"
+
+
+abyss <- "#D9D9D9"
+land <- "#FFFFFF"
+boundary_col <- "#252525"
+
+halo <- "#F7F7F7"
+
+map_limits<- c(xmin=-155, xmax=-120, ymin=39, ymax=60)
+map_bbox <- st_bbox(map_limits)|>
+  st_as_sfc()
+st_crs(map_bbox) <- 4326
+
+map_bbox_bcalb<- map_bbox|>
+  vect()|>
+  project(target_proj)
+
+background_limits <- c(xmin=-180, xmax=-100, ymin=20, ymax=70)
+back_bbox <- st_bbox(background_limits)|>
+  st_as_sfc()
+st_crs(back_bbox) <- 4326
+
+back_bbox_bcalb<- back_bbox|>
+  vect()|>
+  project(target_proj)
+
+xlim <- c(ext(map_bbox_bcalb)$xmin, ext(map_bbox_bcalb)$xmax)
+ylim <- c(ext(map_bbox_bcalb)$ymin, ext(map_bbox_bcalb)$ymax)
+
+countries <- c("Canada", "United States of America")
+na <- ne_countries(scale=10L, country = countries, returnclass = "sv")|>
+  project(target_proj)|>
+  crop(back_bbox_bcalb)
+
+ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+  project(target_proj)|>
+  crop(back_bbox_bcalb)
+
+eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  project(target_proj)|>
+  crop(back_bbox_bcalb)
+  
+area <- vect(here("clean_data","studyarea_final_outside_eez.shp"))|>
+  densify(interval=0.01, flat=TRUE)
+
+area_bcalb <- area|>
+  project(target_proj)
+
+# EBSA 17 boundary, crop and project - Alle added
+ebsa17 <- vect(here("source_data", "NP_17_EBSA.shp")) |>
+  project(target_proj)|>
+  crop(back_bbox_bcalb)
+
+sol_fishing <- rast(here("outputs/prioritizr_solutions", "sol_fishingsmoothed_taxa.tif"))
+
+sol_fishing
+
+sol_inv <- rast(here("outputs/prioritizr_solutions", "sol_inv_fishingunsmoothed_taxa.tif"))
+names(sol_inv) <- "kw_hours"
+
+# uniform cost solutions 
+sol_uniform_cost <- rast(here("outputs/prioritizr_solutions", "sol_0c_current_11-29-26.tif"))
+sol_uniform_cost_2neigh <- rast(here("outputs/prioritizr_solutions", "sol_0c_current_2neigh.tif"))
+```
+
+```{r set mapping function}
+
+plot_solutions <- function(solution){
+  
+  sol_factor <- solution|>
+    subst(0,NA)|>
+    as.factor()
+  
+  ggplot()+
+    geom_spatvector(data=ocean, fill=land, color=NA)+
+    geom_spatraster(data=sol_factor, aes(fill=.data[[names(sol_factor)]]))+
+    scale_fill_viridis_d(name=NULL, direction=1, na.translate=FALSE, na.value="transparent", labels = "Selected")+
+    geom_spatvector(data=na, fill=abyss, color=land)+
+    geom_spatvector(data=eez, aes(linetype="EEZ"), color=boundary_col, fill=NA, linewidth=0.4)+
+  geom_spatvector(data=area, color=halo, fill=NA, linewidth=0.9)+
+  geom_spatvector(data=area, aes(linetype="Study Area"), color=boundary_col, fill=NA, linewidth=0.4)+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), guide=guide_legend(order=2))+
+    geom_spatvector(data=ebsa17, fill=NA, aes(color="EBSA 17"), linewidth=0.5)+
+    scale_color_manual(name=NULL, values=c("EBSA 17" = "goldenrod3"))+
+     coord_sf(crs=target_proj, default_crs=target_proj, xlim=xlim, ylim=ylim, expand=FALSE)+
+    annotation_north_arrow(location="tr", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.75, "cm"),
+    pad_y = unit(0.75, "cm"))+
+  annotation_scale(location="tr")+
+    theme_bw()+
+  theme(legend.position = "bottom",
+        legend.box = "horizontal",
+        legend.justification = "left")
+}
+
+```
+
+```{r create maps}
+
+sol_fishing_map <- plot_solutions(sol_fishing)
+
+sol_inv_map <- plot_solutions(sol_inv)
+
+sol_uniform_cost_map <- plot_solutions(sol_uniform_cost)
+sol_uniform_cost_map
+
+sol_uniform_cost_2neigh_map <- plot_solutions(sol_uniform_cost_2neigh)
+sol_uniform_cost_2neigh_map
+
+
+ggsave(here("outputs/maps", "sol_fishingsmoothed_taxa_map.png"), sol_fishing_map, dpi=300)
+ggsave(here("outputs/maps", "sol_inv_fishingunsmoothed_taxa_map.png"), sol_inv_map, dpi=300)
+ggsave(here("outputs/maps", "sol_uniform_cost_map.png"), sol_uniform_cost_map, dpi = 300)
+ggsave(here("outputs/maps", "sol_uniform_cost_2neigh.png"), sol_uniform_cost_2neigh_map, dpi = 300)
+
+```

@@ -1,0 +1,159 @@
+---
+title: "existing_jursidictions_mapping"
+author: "EJB"
+format: html
+---
+
+```{r load libraries}
+
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(rnaturalearthhires)
+library(paletteer)
+library(RColorBrewer)
+library(here)
+library(janitor)
+library(ggplot2)
+library(ggpattern)
+library(ggspatial)
+library(ggnewscale)
+library(patchwork)
+
+```
+
+Step 1: Set colors and limits
+```{r set colors and base map}
+
+abyss <- "#D9D9D9"
+land <- "#FFFFFF"
+boundary_col <- "#252525"
+npfc_col <- "#D73027"
+iattc_col <- "#91BFDB"
+fao_col <- "#FEE090"
+
+
+
+limits<- c(xmin=-160, xmax=-120, ymin=36, ymax=62)
+xlim <- limits[1:2]
+ylim <- limits[3:4]
+
+limits_bbox <- st_bbox(limits)
+limits_sf <- st_as_sfc(limits_bbox)
+st_crs(limits_sf) <- 4326
+
+limits_sf <- vect(limits_sf)
+```
+
+Step 2: load files
+```{r load necessary files}
+countries <- c("Canada", "United States of America")
+na_large <- ne_countries(scale=10L, continent = "North America", returnclass = "sv")
+
+na_sf <- st_as_sf(na_large)
+st_crs(na_sf) <- 4326
+
+na_bbox <- st_bbox(na_sf)
+
+na <- na_large |> 
+   crop(limits)
+
+ocean_lg <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")
+
+ocean <- ocean_lg|>
+  crop(limits)
+
+eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  crop(limits)
+  
+area <- st_read(here("clean_data","studyarea_final_outside_eez.shp"))
+
+ebsa <- vect(here("source_data", "NP_17_EBSA.shp"))
+
+npfc_sf <- st_read(here("source_data/npfc", "npfc_360_ffa_spc_sla_poly_apr24.shp")) # geometries on this SF are flipped, so we have to rectify
+st_geometry(npfc_sf) <- st_geometry(npfc_sf)*matrix(c(0,1,1,0), 2,2)
+st_crs(npfc_sf) <- 4326
+npfc <- vect(npfc_sf)
+
+fao <- vect(here("source_data/fao_67", "fao.shp"))
+iattc <- vect(here("source_data/iattc", "RFB_IATTC.shp"))
+```
+
+Step 3: set base map
+```{r set base map}
+base_map <- ggplot()+
+  geom_spatvector(data=ocean, fill=abyss, color=NA)+
+  geom_spatvector(data=na, fill=land, color="grey")+
+  annotation_north_arrow(location="bl", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.75, "cm"),
+    pad_y = unit(0.75, "cm"))+
+  annotation_scale(location="bl")+
+  theme_bw()
+
+base_map
+```
+
+Step 4: Study Area Map
+```{r study area map}
+
+# Making an inset map in patchwork so need to make 2 different maps
+# Inset map: Geographic Context
+
+study_inset <- ggplot()+
+  geom_spatvector(data=ocean_lg, fill=abyss, color=NA)+
+  geom_spatvector(data=na_large, fill=land, color="grey")+
+  geom_spatvector(data=limits_sf, color="red", fill=NA)+
+  coord_sf(xlim=c(-170, -60), ylim=c(20, 75))+
+  theme_void()+
+  theme(
+    plot.margin      = margin(0, 0, 0, 0),
+    plot.background  = element_rect(fill = "white", color = "black", linewidth = 0.6),
+    panel.border     = element_rect(fill = NA, color = "black", linewidth = 0.6)
+  )
+  
+study_inset
+
+# Main map: Zoomed in Study Area
+study_main <- base_map+
+  geom_spatvector(data=eez, linetype="dashed", color="black", fill=NA)+
+  geom_spatvector(data=area, linetype="solid", color="black", fill=NA)+
+  geom_spatvector(data=ebsa, linetype="solid", linewidth=0.6, color="goldenrod3", fill=NA)+
+  coord_sf(xlim = xlim, ylim=ylim, expand=FALSE)
+  
+study_main
+
+# Combine
+
+study_final <- study_main+
+  inset_element(study_inset, right=1, left=0.7, bottom=0.7, top=1, align_to = "plot")
+
+study_final
+
+#save
+ggsave(here("outputs/maps", "studyarea_w_inset.png"), study_final, dpi=300)
+```
+
+Step 5: Jurisdictional Overlap Map
+```{r jursidiction map}
+
+juris_map <- base_map+
+  scale_pattern_manual(name=NULL, values=c("Study Area"="stripe"), guide=guide_legend(order=3))+
+  geom_spatvector(data=npfc, aes(color="NPFC"), fill=npfc_col, alpha=0.3,   linewidth=0.7)+
+  geom_spatvector(data=iattc, aes(color="IATTC"), fill=iattc_col, alpha=0.3, linewidth=0.7)+
+  scale_color_manual(name="Management Areas", values=c("IATTC"=iattc_col, "NPFC"=npfc_col), breaks=c("FAO 67","IATTC", "NPFC"), guide=guide_legend(order=1))+
+  new_scale_color()+
+  geom_sf_pattern(data=area, aes(pattern="Study Area"), pattern_angle=45, pattern_spacing=0.02, pattern_fill=boundary_col, pattern_color=NA, fill=NA, color=boundary_col, linewidth=0.5)+
+  geom_spatvector(data=fao, aes(color="FAO 67"), fill=NA, alpha=0.3, linewidth=0.9)+
+  scale_color_manual(name=NULL, values=c("FAO 67"=fao_col), guide=guide_legend(order=2))+
+  geom_spatvector(data=eez, aes(linetype="EEZ"), fill=NA, color=boundary_col, linewidth=0.5)+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed"), guide=guide_legend(order=2))+
+  coord_sf(xlim = xlim, ylim=ylim, expand=FALSE)
+
+juris_map
+
+ggsave(here("outputs/maps", "rfmo_jursidictions.png"), juris_map, dpi=300)
+```

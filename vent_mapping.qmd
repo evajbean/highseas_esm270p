@@ -1,0 +1,144 @@
+---
+title: "Mapping Vents"
+author: "EJB"
+format: html
+editor: source
+---
+```{r load libraries}
+
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(rnaturalearthhires)
+library(paletteer)
+library(RColorBrewer)
+library(here)
+library(janitor)
+library(ggplot2)
+library(ggpattern)
+library(ggspatial)
+library(ggnewscale)
+library(patchwork)
+
+```
+
+Step 1: Set colors and make base map
+```{r setting colors and making base map}
+
+# Colors:
+abyss <- "#D9D9D9"
+land <- "#FFFFFF"
+boundary_col <- "#252525"
+vents_col <- "#A50F15"
+
+# Limits:
+limits<- c(-160, -120, 36, 62)
+xlim <- limits[1:2]
+ylim <- limits[3:4]
+
+# Create base map
+countries <- c("Canada", "United States of America")
+na <- ne_countries(scale=10L, country = countries, returnclass = "sv")|>
+  crop(limits)
+ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+  crop(limits)
+
+base_map <- ggplot()+
+  geom_spatvector(data=ocean, fill=abyss, color=NA)+
+  geom_spatvector(data=na, fill=land, color="grey")+
+  theme_bw()
+
+base_map
+```
+
+Step 2: load additional data layers and create zoom-in box
+```{r loading necessary layers}
+
+eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  crop(limits)
+  
+area <- st_read(here("clean_data","studyarea_final_outside_eez.shp"))
+vents <- read_csv(here("clean_data", "clean_jdf_vents.csv"))|>
+  vect(geom=c("longitude", "latitude"), crs="EPSG:4326")
+
+plot(vents)
+
+zoomplot_lims <- c(xmin=-132,xmax=-128, ymin=44, ymax=47)
+
+vent_zoombbox <- st_bbox(zoomplot_lims)|>
+  st_as_sfc()
+st_crs(vent_zoombbox) <- 4326
+
+zoomplot_x <- zoomplot_lims[1:2]
+zoomplot_y <- zoomplot_lims[3:4]
+```
+
+Plot!
+```{r create plots}
+
+# Zoomed out map:
+vents_gg <- base_map+
+  geom_spatvector(data=eez, aes(linetype="EEZ"), fill=NA, color=boundary_col, linewidth=0.5)+
+  geom_spatvector(data=area, aes(linetype="Study Area"), color=boundary_col, fill=NA)+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area"), guide=guide_legend(order=2))+
+  geom_spatvector(data=vents, aes(color="Vents"), shape=19, size=0.5, key_glyph="point")+
+  scale_color_manual(name=NULL, values=c("Vents"=vents_col), guide=guide_legend(order=1))+
+  annotation_north_arrow(location="tr", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.75, "cm"),
+    pad_y = unit(0.75, "cm"))+
+  annotation_scale(location="tr")+
+  coord_sf(xlim=xlim, ylim=ylim, expand=FALSE)+
+  theme_bw()
+
+
+vents_gg
+
+# Zoomed out map with reference box
+vents_refbox <- vents_gg+
+  geom_sf(data=vent_zoombbox, fill=NA, color="red", linewidth=0.4)+
+  coord_sf(xlim=xlim, ylim=ylim, expand=FALSE)+
+  theme_bw()
+  
+vents_refbox
+
+ggsave(here("outputs/maps", "ventlocations_zoomedout.png"), vents_refbox, height=7, width=7, unit="in",dpi=300)
+
+# zoomed in map
+vents_zoom <- vents_gg+
+  annotation_north_arrow(location="tr", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.75, "cm"),
+    pad_y = unit(0.75, "cm"))+
+  annotation_scale(location="tr")+
+  coord_sf(xlim=zoomplot_x, ylim=zoomplot_y, expand=FALSE)+
+  theme_bw()
+
+vents_zoom
+
+ggsave(here("outputs/maps", "ventlocations_zoomedin.png"), vents_zoom, height=7, width=7, unit="in", dpi=300)
+```
+
+Combine into inset map
+```{r make inset map}
+
+main_map <- vents_zoom
+inset_map <- base_map+
+  geom_spatvector(data=eez, linetype="dashed", fill=NA, color=boundary_col, linewidth=0.5)+
+  geom_spatvector(data=area, linetype="solid", color=boundary_col, fill=NA)+
+  geom_spatvector(data=vents, color=vents_col, shape=19, size=0.5)+
+  geom_sf(data=vent_zoombbox, fill=NA, color="red", linewidth=0.4)+
+  theme_void()+
+  theme(panel.background = element_rect(fill = "white", color = "black", linewidth = 0.8))
+
+vents_inset <- main_map+
+  inset_element(inset_map, left = 0, bottom = 0.45, right = 0.45, top = 1, align_to = "panel")
+
+vents_inset
+
+ggsave(here("outputs/maps", "ventlocations_inset.png"), vents_inset, height=7, width=7, unit="in", dpi=300)
+
+```

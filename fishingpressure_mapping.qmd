@@ -1,0 +1,202 @@
+---
+title: "fishingpressure_mapping"
+author: "EJB"
+format: html
+---
+
+```{r load libraries}
+library(tidyverse)
+library(tidyterra)
+library(sf)
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(rnaturalearthhires)
+library(paletteer)
+library(RColorBrewer)
+library(here)
+library(janitor)
+library(ggplot2)
+library(ggpattern)
+library(ggspatial)
+library(ggnewscale)
+
+```
+
+```{r set colors, color ramp and basemap}
+
+abyss <- "#D9D9D9"
+land <- "#FFFFFF"
+boundary_col <- "#252525"
+
+halo <- "#F7F7F7"
+
+map_limits<- c(-160, -120, 39, 62)
+
+countries <- c("Canada", "United States of America")
+na <- ne_countries(scale=10L, country = countries, returnclass = "sv")|>
+  crop(map_limits)
+ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+  crop(map_limits)
+
+eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  crop(map_limits)
+  
+area <- vect(here("clean_data","studyarea_final_outside_eez.shp"))
+
+
+```
+
+```{r setting mapping function to make it easier for complicated fishing data}
+
+# creating color limits for viz -- from Gavin
+
+colour_limits <- function(values) {
+  v <- values[values > 0]
+  c(0, unname(10^ceiling(log10(quantile(v, 0.99)))))
+}
+
+
+# setting log labels -- from Gavin @ emLab
+
+log_labels <- function(breaks) {
+  labels <- vapply(
+    breaks,
+    function(b) {
+      if (b >= 1000) {
+        scales::label_number(accuracy = 1, scale_cut = scales::cut_short_scale())(b)
+      } else {
+        format(b, scientific = FALSE, drop0trailing = TRUE, trim = TRUE)
+      }
+    },
+    character(1)
+  )
+  labels[1] <- paste(labels[1])
+  labels[length(labels)] <- paste("≥", labels[length(labels)])
+  labels
+}
+
+# setting fill function with legend placement -- from Gavin
+
+fill_kw_hours <- function(name, limits) {
+  top <- log10(limits[2])
+  ggplot2::scale_fill_viridis_c(
+    option = "viridis",
+    trans = "log1p",
+    begin=0.2,
+    end=1,
+    limits = limits,
+    breaks = c(0, 10^(0:top)),
+    labels = log_labels,
+    oob = scales::squish,
+    name = name,
+    guide = ggplot2::guide_colourbar(
+      title.position = "top",
+      barwidth = ggplot2::unit(16, "lines"),
+      barheight = ggplot2::unit(1, "lines")
+    )
+  )
+}
+
+
+```
+
+Step 1: clean fishing data to larger bbox
+Previous cost layer creation has only created data in a smaller area; want to include inside and outside EEZ
+
+```{r clean fishing data to larger bbox}
+
+bbox <- vect(here("clean_data", "gfwbbox_sm.shp"))
+bbox_rast <- bbox_rast <- rast(bbox, ext=ext(map_limits), res=0.05, crs="EPSG:4326")
+
+gfw <- fread(here("source_data", "ais_fishing_activity_by_pixel_0p05deg_yearly.csv.gz"), 
+             select = c("year", "lon_center", "lat_center", "kw_hours"))
+
+gfw_1825 <- gfw[year >=2018 & year < 2026]
+
+years_list <- vector("list", length(unique(gfw_1825$year)))
+names(years_list) <- sort(unique(gfw_1825$year))
+years <- as.integer(names(years_list))
+
+for (yr in years){
+  
+  one_year <- gfw_1825[year == yr]
+  
+  gfw_clean <- one_year |>
+  fgroup_by(lon_center, lat_center)|>
+  fsummarize(sum_kwhrs = sum(kw_hours, na.rm=TRUE))
+  
+  years_list[[as.character(yr)]] <- rast(gfw_clean, ext=ext(bbox_rast), type="xyz", crs="EPSG:4326")
+  
+}
+
+fishing_unsmoothed <- rast(years_list)|>
+  subst(NA, 0)|>
+  mean()
+
+names(fishing_unsmoothed) <- "kw_hours"
+
+writeRaster(fishing_unsmoothed, here("outputs", "for_maps_fishing_unsmoothed_wgs.tif"), overwrite=TRUE)
+
+```
+
+Step 2: Smooth data (see prioritizr script for context)
+```{r smoothing it}
+
+fishing_8yr_nbrhd <- focal(fishing_8yr_avg, w=3, fun="mean", na.rm=TRUE, na.policy="omit")
+
+global(fishing_8yr_nbrhd, c("min", "max"), na.rm=TRUE) # tiny minimum value - likely noise from spatial smoothing
+
+# set a tolerance to filter out noise before reclassifying zeroes
+
+tol <- 1e-9
+
+fishing_8yr_nbrhd <- ifel(fishing_8yr_nbrhd<tol, 0, fishing_8yr_nbrhd)
+
+nonzero_min <- global(ifel(fishing_8yr_nbrhd>0, fishing_8yr_nbrhd, NA), "min", na.rm=TRUE)[[1]]
+
+fishing_smoothed <- ifel(fishing_8yr_nbrhd == 0, nonzero_min, fishing_8yr_nbrhd)
+
+global(fishing_8yr_final, c("min", "max"), na.rm=TRUE)
+
+writeRaster(fishing_smoothed, here("outputs/fishing_rasts_smoothed/for_maps_fishing_smoothed_wgs.tif"), overwrite=TRUE)
+
+```
+
+```{r plot function}
+vals_unsmoothed <- values(fishing_unsmoothed, na.rm=TRUE)[,1]
+vals_smoothed <- values(fishing_smoothed, na.rm=TRUE)[,1]
+
+
+plot_fishing <- function(pixels, vals, title="Fishing Effort in kWh (8yr Average)"){
+  plot <- ggplot()+
+  geom_spatvector(data=ocean, fill=abyss, color=NA)+
+  geom_spatraster(data=fishing_unsmoothed, aes(fill=kw_hours))+
+  fill_kw_hours(title, limits=colour_limits(vals))+
+  geom_spatvector(data=na, fill=land, color="grey")+
+  geom_spatvector(data=eez, color=halo, fill=NA, linewidth=0.9)+
+  geom_spatvector(data=eez, aes(linetype="EEZ"), color=boundary_col, fill=NA, linewidth=0.4)+
+  geom_spatvector(data=area, color=halo, fill=NA, linewidth=0.9)+
+  geom_spatvector(data=area, aes(linetype="Study Area"), color=boundary_col, fill=NA, linewidth=0.4)+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), guide=guide_legend(order=2))+
+  annotation_north_arrow(location="tr", which_north="true", style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.75, "cm"),
+    pad_y = unit(0.75, "cm"))+
+  annotation_scale(location="tr")+
+  coord_sf(xlim=map_limits[1:2], ylim=map_limits[3:4], expand=FALSE)+
+  theme_bw()+
+  theme(legend.position = "bottom",
+        legend.box = "horizontal",
+        legend.justification = "left")
+}
+
+unsmoothed_plot <- plot_fishing(fishing_unsmoothed, vals_unsmoothed)
+smoothed_plot <- plot_fishing(fishing_smoothed, vals_smoothed, title = "Smoothed Fishing Effort in kWh (8yr Average)")
+
+unsmoothed_plot
+smoothed_plot
+
+ggsave(here("outputs/maps", "fishing_unsmoothed.png"), unsmoothed_plot, height=7, width=8, unit="in", dpi=300)
+ggsave(here("outputs/maps", "fishing_smoothed.png"), smoothed_plot, height=7, width=8, unit="in", dpi=300)
+```
