@@ -52,11 +52,18 @@ limits<- c(-160, -120, 36, 62)
 
 
 ```{r loading layers}
+# setting ocean file path:
+
+d <- file.path(tempdir(), "ocean")
+unzip(f, exdir = d)
+
+########################################
 
 countries <- c("Canada", "United States of America")
 na <- ne_countries(scale=10L, country = countries, returnclass = "sv")|>
   crop(limits)
-ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+
+ocean <- vect(file.path(d, "ne_10m_ocean.shp"))|>
   crop(limits)
 
 eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>

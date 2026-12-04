@@ -4,6 +4,8 @@ author: "EJB"
 format: html
 ---
 
+# RUN PRIORITZR SCRIPTS FIRST
+
 ```{r load libraries}
 library(tidyverse)
 library(tidyterra)
@@ -25,6 +27,13 @@ library(ggnewscale)
 
 ```{r set colors, color ramp and basemap}
 
+# setting ocean file path:
+
+d <- file.path(tempdir(), "ocean")
+unzip(f, exdir = d)
+
+########################################
+
 abyss <- "#D9D9D9"
 land <- "#FFFFFF"
 boundary_col <- "#252525"
@@ -36,7 +45,8 @@ map_limits<- c(-160, -120, 39, 62)
 countries <- c("Canada", "United States of America")
 na <- ne_countries(scale=10L, country = countries, returnclass = "sv")|>
   crop(map_limits)
-ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+
+ocean <- vect(file.path(d, "ne_10m_ocean.shp"))|>
   crop(map_limits)
 
 eez <- vect(here("source_data", "eez_boundaries_v12.shp"))|>

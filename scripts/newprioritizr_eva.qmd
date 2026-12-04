@@ -315,7 +315,7 @@ tx_sol_80 <- (tx_sol_abundance >= thresh)
 
 plot(tx_sol_80)
 
-writeRaster(tx_sol_abundance, here("outputs/prioritizr_solutions", "sol_0c_taxa_freq.tif"))
+writeRaster(tx_sol_abundance, here("outputs/prioritizr_solutions", "sol_0c_taxa_freq.tif"), overwrite=TRUE)
 
 ```
 
@@ -337,7 +337,7 @@ plot(s_fish)
 s_fish
 
 # save
-writeRaster(s_fish, here("outputs/prioritizr_solutions", "sol_fishingsmoothed_taxa.tif"))
+writeRaster(s_fish, here("outputs/prioritizr_solutions", "sol_fishingsmoothed_taxa.tif"), overwrite=TRUE)
 ```
 
 ```{r target and cost summaries s1}
@@ -602,7 +602,7 @@ plot(s_inv_taxa) # as expected, almost the exact opposite of our original cost r
 
 s_inv_taxa
 
-writeRaster(s_inv_taxa, here("outputs/prioritizr_solutions", "sol_inv_fishingunsmoothed_taxa.tif"))
+writeRaster(s_inv_taxa, here("outputs/prioritizr_solutions", "sol_inv_fishingunsmoothed_taxa.tif"), overwrite=TRUE)
 
 # calculate selected area
 
@@ -731,88 +731,6 @@ features_ebsa
 plot(features_ebsa)
 
 compareGeom(features_ebsa, cost_ebsa)
-```
-
-Step 2: replicate problem
-```{r ebsa problem}
-
-p_ebsa <- problem(cost_ebsa, features=features_ebsa)|>
-  add_min_set_objective()|>
-  add_relative_targets(0.3)|>
-  add_binary_decisions()|>
-  add_boundary_penalties(0.01, edge_factor = 0.5)|>
-  add_gurobi_solver(verbose = FALSE, numeric_focus = TRUE)
-
-s_ebsa <- solve(p_ebsa)
-
-plot(s_ebsa)
-
-```
-
-What about our smaller study area?
-Step 1: set features/cost
-```{r study area, features and costs}
-
-studyarea <- vect(here("source_data", "biodiverseas_studyarea_coarse.shp"))|>
-  project("EPSG:3005")
-
-expanse(studyarea)/1e6
-
-cost_study <- cost |>
-  crop(studyarea)|>
-  mask(studyarea)
-
-plot(log1p(cost_study))
-
-features_study <- features|>
-  crop(studyarea)|>
-  mask(studyarea)|>
-  crop(cost_study)|>
-  mask(cost_study)
-
-compareGeom(features_study, cost_study)
-```
-
-Step 2: Replicate problem
-```{r fishing, smaller study area}
-
-p_study <- problem(cost_study, features=features_study)|>
-  add_min_set_objective()|>
-  add_relative_targets(0.3)|>
-  add_binary_decisions()|>
-  add_gurobi_solver(verbose = FALSE, numeric_focus = TRUE)
-
-s_study <- solve(p_study)
-
-s_study
-
-plot(s_study) # evidence for value in neighbor constraints
-
-studyarea_cost <- eval_cost_summary(p_study, s_study)
-
-eval_target_coverage_summary(p_study, s_study)
-
-percent_cost_study <- studyarea_cost$cost/global(cost_study, "sum", na.rm=TRUE)[[1]] 
-# only 0.18% of total proxied cost in the area
-
-
-```
-
-```{r fishing, BLM, smaller study area}
-
-p_blm <- problem(cost_study, features=features_study)|>
-  add_min_set_objective()|>
-  add_relative_targets(0.3)|>
-  add_boundary_penalties(0.5, edge_factor = 0.5)|>
-  add_binary_decisions()|>
-  add_gurobi_solver(verbose = FALSE, numeric_focus = TRUE, time_limit = 3600)
-
-s_blm <- solve(p_blm)
-
-s_blm
-
-plot(s_blm)
-
 ```
 
 What about the overlap between prioritized areas for features only and the inverse cost layer?
