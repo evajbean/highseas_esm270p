@@ -5,11 +5,11 @@ format: html
 editor: visual
 ---
 
-# Clean Prioritizr Code 
+# Clean Prioritizr Code
+
 ## Author: Alle
 
-Started: 11 November 2026
-Last Updated: 23 November 2026
+Started: 11 November 2026 Last Updated: 4 December 2026
 
 Building: A **uniform-cost layer** prioritizr problem, without fishing data included
 
@@ -41,15 +41,6 @@ library(sf)
 library(gt)
 ```
 
-# NEW CHANGES
-
-1.  Make a uniform cost raster from the 8-yr spatially smoothed fishing raster
-
-- plot & see if I need to crop to the outside-eez
-
-2.  Pull all features, and separately crop (AquaX) or resample (vents & seamounts), then crop, and then mask to the fishing raster. Always resample, crop, mask (in that order)
-
-3.  Stack features together in a multilayer raster
 
 ```{r Make a uniform cost raster, using 8-yr spatially smoothed fishing raster as the base}
 
@@ -58,14 +49,14 @@ fishing_8yr_smooth_bcalb <- rast(here("outputs/fishing_rasts_smoothed", "fishing
 
 # Confirming cropping and extent  
 plot(fishing_8yr_smooth_bcalb) # confirmed that it is cropped to the high seas only (nothing within eez)
-fishing_8yr_smooth_bcalb # confirming extent = -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+fishing_8yr_smooth_bcalb # confirming extent = -1054121, 785878.5, -542342.2, 1417658  (xmin, xmax, ymin, ymax)
 
 # Make this a uniform cost by multiplying every cell by 0 and then adding 1
 constant_cost <- (fishing_8yr_smooth_bcalb*0)+1
 
 # Confirm that this made a uniform cost raster
 plot(constant_cost) # yes, every cell has a value of 1
-constant_cost # confirming extent = -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax) and CRS = BC Albers
+constant_cost # confirming extent = -1054121, 785878.5, -542342.2, 1417658  (xmin, xmax, ymin, ymax)
 
 ```
 
@@ -117,7 +108,7 @@ spp_rich_masked <- lapply(species_rich_layers, function(f){
 
 # Check to see if this worked
 plot(spp_rich_masked[[1]]) # Visual inspection (of spp_rich_current) looks good
-spp_rich_masked[[1]] # Confirm extent matches cost raster: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
+spp_rich_masked[[1]] # Confirm extent matches cost raster: -1054121, 785878.5, -542342.2, 1417658  (xmin, xmax, ymin, ymax)
 
 ```
 
@@ -153,6 +144,22 @@ plot(vents_masked)
 vents_masked # confirm extent matches cost raster: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
 
 ```
+```{r Combine all 3 feature layers into multilayer raster}
+# Resampled, masked, and cropped in previous code chunks above. Now all we need to do here is combine the feature layers into a multilayer raster
+
+# Make a list of the features we want to combine, then combine into multilayer raster
+features_current <- list(spp_rich_masked[[1]], seamounts_masked, vents_masked)
+
+# Then combine into multilayer raster
+features_current <- terra::rast(features_current)
+
+# Confirm the extents match the cost raster
+plot(features_current)
+features_current
+
+compareGeom(constant_cost, features_current) # should return TRUE
+
+```
 
 ```{r Creating new study area polygon clipped to EEZs, so only high seas included}
 # Code for our finalized study area (as of 14 November 2026)
@@ -178,7 +185,9 @@ plot(bbox_highseas)
 writeVector(bbox_highseas, here("clean_data", "studyarea_final_outside_eez.shp"))
 ```
 
-```{r Mask rasters to study area & create feature stack - PRESENT DAY}
+```{r Archived Code: Creating a reference raster to mask layers to}
+# Used in original workflow, but no longer needed. Keeping code in case of future use. 
+
 # Define lat/long extent of our study area [UPDATED on Sat 11/14 to new study area - IATTC + FAO]
 limits <- c(-150, -120, 40, 62) # Formerly: (-160, -120, 39, 62)
 
@@ -206,26 +215,12 @@ plot(bbox_bcalb) # has a curved bottom edge! yay!
 ref <- terra::rast(terra::ext(bbox_bcalb), res = 5000, crs="EPSG:3005")
 ref
 
-########### 
-# Resampled, masked, and cropped in previous code chunks above. Now all we need to do here is combine the feature layers into a multilayer raster
-
-# Make a list of the features we want to combine, then combine into multilayer raster
-features_current <- list(spp_rich_masked[[1]], seamounts_masked, vents_masked)
-
-# Then combine into multilayer raster
-features_current <- terra::rast(features_current)
-
-# Confirm the extents match the cost raster
-plot(features_current)
-features_current # extents: -1054121, 785061.7, -543660.5, 1415760  (xmin, xmax, ymin, ymax)
-
-compareGeom(constant_cost, features_current)
-
 ```
 
 ```{r Mask rasters to study area & create feature stack - FUTURE SCENARIOS}
 
 # Same code as chunk above, but applying it to the projected species richness layers
+# Uses archived masking process
 
 # [SKIP if already created] Load in bounding box (bbox clipped to EEZ boundary)
 bbox_highseas <- vect(here("clean_data", "studyarea_final_outside_eez.shp"))
@@ -286,7 +281,6 @@ features_85_100 <- terra::rast(features_85_100)
 
 plot(features_85_100)
 ```
-
 
 ## Building Zero-Cost Prioritizr Problem
 
