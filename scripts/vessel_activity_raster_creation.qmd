@@ -1,0 +1,454 @@
+---
+title: "vessel_activity_raster_creation"
+author: "Alle Brown-Law"
+format: html
+editor: visual
+---
+
+# Vessel Activity Layers
+
+Categorizing vessel classes into four groups, and then creating aggregated (summed) total hours & kilowatt hours of vessel activity in each pixel, based on the GFW data pulled by Gavin on 10/16/2026.
+
+The code below uses only the **2025** vessel effort data.
+
+```{r Initial data filtering and aggregation}
+# Load libraries
+library(terra)
+library(here)
+library(tidyverse)
+library(janitor)
+library(sf)
+
+source(here("gfw_functions.R"))
+
+# Read in vessel activity CSV files (from GitHub Repo)
+vessel_effort_by_pixel_2025 <- read.csv(here("source_data", 
+                                             "ais_effort_by_pixel_0p05deg_2025.csv.gz"))
+
+#### Create individual data frames for 4 vessel categories: fishing, shipping, passenger, and other non-fishing (see categorization table below)
+
+# shipping dataframe
+shipping_effort_2025 <- vessel_effort_by_pixel_2025 |>
+  filter(vessel_class %in% c("cargo", "tanker", "cargo_or_tanker", 
+                             "cargo_or_reefer", "bunker_or_tanker", "container_reefer",
+                             "specialized_reefer", "reefer"))
+
+# fishing dataframe - includes only active fishing hours, no non-fishing hours 
+fishing_effort_2025 <- vessel_effort_by_pixel_2025 |>
+  filter(fishing_vessel == TRUE) |>
+  filter(fishing_activity == TRUE)
+
+# code to pull *all* hours by fishing vessels, not just active fishing
+  # fishing_vessel_all_hrs_2025 <- vessel_effort_by_pixel_2025 |>
+  #   filter(vessel_class %in% c("drifting_longlines", "trawlers", "set_longlines", 
+  #                              "fixed_gear", "pots_and_traps", "fishing", "trollers",
+  #                              "squid_jigger","set_gillnets"))
+
+
+# passenger dataframe
+passenger_effort_2025 <- vessel_effort_by_pixel_2025 |>
+  filter(vessel_class %in% c("passenger"))
+
+# other non-fishing dataframe
+other_effort_2025 <- vessel_effort_by_pixel_2025 |>
+  filter(vessel_class %in% c("dredge_non_fishing", "seismic_vessel", "patrol_vessel", 
+                             "tug", "non_fishing", "supply_vessel"))
+
+#### Sum vessel activity within each pixel and by vessel category
+
+# create an aggregating function to sum each category by pixel
+agg <- function(x) {
+  x |> group_by(lon_center, lat_center) |> # groups data in the same pixel, longitude first
+    summarize(hours = sum(hours, na.rm = TRUE), # sum of hours
+              kw_hours = sum(kw_hours, na.rm = TRUE), # sum of kilowatt hours
+              .groups = "drop") #removes the grouping after running function
+}
+
+# apply function to each vessel category
+shipping_agg_2025 <- agg(shipping_effort_2025)
+fishing_agg_2025 <- agg(fishing_effort_2025)
+passenger_agg_2025 <- agg(passenger_effort_2025)
+other_agg_2025 <- agg(other_effort_2025)
+
+# sanity check #1: all vessels in our raw dataset accounted for? Yes, this returns TRUE
+nrow(shipping_effort_2025) + nrow(fishing_effort_2025) + nrow(passenger_effort_2025) + nrow(other_effort_2025) == nrow(vessel_effort_by_pixel_2025)
+
+# sanity check #2: create ggplot of aggregated data layer to confirm they look similar to Gavin's
+fishing_plot <- fishing_agg_2025 |>
+  ggplot(aes(x = lon_center, y = lat_center, fill = kw_hours)) +
+  geom_tile() +
+  scale_fill_continuous() +
+  theme_bw()
+fishing_plot
+
+#### Saving aggregated datasets to "clean_data" folder for mapping
+agg_list <- list(shipping = shipping_agg_2025, 
+                 fishing = fishing_agg_2025, 
+                 passenger = passenger_agg_2025, 
+                 other = other_agg_2025)
+
+for (nm in names(agg_list)) {
+  write_csv(agg_list[[nm]], here("clean_data", paste0(nm, "_agg_2025.csv")))
+}
+
+```
+
+## Categorizing our Vessel Classes
+
+The vessel data from Global Fishing Watch includes **all** vessels with AIS. Because we are interested in categorizing different human uses and threats, we will separate the vessels into 4 categories: shipping, fishing, passenger, and other non-fishing. The breakdown of vessel classes in each category is included in the table below.
+
++-------------------+-----------------------------------------------------------------------------------------------------------------------+
+| Category          | Vessel Classes Included                                                                                               |
++===================+=======================================================================================================================+
+| Shipping          | - "cargo"                                                                                                             |
+|                   | - "tanker"                                                                                                            |
+|                   | - "cargo_or_tanker"                                                                                                   |
+|                   | - "cargo_or_reefer"                                                                                                   |
+|                   | - "bunker_or_tanker"                                                                                                  |
+|                   | - "container_reefer"                                                                                                  |
+|                   | - "specialized_reefer"                                                                                                |
+|                   | - "reefer"                                                                                                            |
++-------------------+-----------------------------------------------------------------------------------------------------------------------+
+| Fishing           | - "drifting_longlines"                                                                                                |
+|                   | - "trawlers"                                                                                                          |
+|                   | - "set_longlines"                                                                                                     |
+|                   | - "fixed_gear"                                                                                                        |
+|                   | - "pots_and_traps"                                                                                                    |
+|                   | - "fishing" *(gear unknown)*                                                                                          |
+|                   | - "trollers"                                                                                                          |
+|                   | - "squid_jigger"                                                                                                      |
+|                   | - "set_gillnets"                                                                                                      |
++-------------------+-----------------------------------------------------------------------------------------------------------------------+
+| Passenger         | - "passenger"                                                                                                         |
++-------------------+-----------------------------------------------------------------------------------------------------------------------+
+| Other Non-Fishing | - "dredge_non_fishing"                                                                                                |
+|                   | - "seismic_vessel"                                                                                                    |
+|                   | - "patrol_vessel"                                                                                                     |
+|                   | - "tug"                                                                                                               |
+|                   | - "non_fishing"                                                                                                       |
+|                   | - "supply_vessel" *(support ship that transports supplies to fishing vessels at sea, but does not do active fishing)* |
++-------------------+-----------------------------------------------------------------------------------------------------------------------+
+
+# Rasters of Vessel Activity
+
+Creating raster files from our aggregated layers created above.
+
+```{r Define bbox extent}
+
+### Defining raster extent via the bounding box
+bbox_sm <- vect(here("clean_data", "gfwbbox_sm.shp"))
+
+# Project bbox to BC Albers
+bbox_sm_bcalb <- project(bbox_sm, "EPSG:3005")
+
+# Define the extent of the bbox
+bbox_sm_bcalb
+# extent (meters): -1859187, 1523868, -536860.2, 2269514  (xmin, xmax, ymin, ymax)
+# now, use this extent when creating rasters for the vessel activity layers
+
+```
+
+```{r Reprojecting to BC Albers}
+
+#### Re-Projecting aggregated GFW data into BC Albers
+# Coordinates associated with each cell need to be transformed to meters, currently in degrees in WGD84
+
+# Step 1: convert each aggregated vessel layer to *points* in the original CRS (WGS84), then project to BC Albers
+
+# Use finer points to keep the ~5km output
+# This will split each source pixel into subcells before projecting = more points per new cell
+to_pts_fine <- function(df, fact = 5) {
+  r <- rast(df[, c("lon_center", "lat_center", "hours", "kw_hours")], 
+            type = "xyz", crs = "EPSG:4326") # creates a raster first
+  r_fine <- disagg(r, fact = fact) / (fact^2) # split cells into subcells, conserves totals
+  as.points(r_fine) |> project("EPSG:3005")
+}
+
+# Apply fine points function to each aggregated data set
+shipping_pts <- to_pts_fine(shipping_agg_2025)
+fishing_pts <- to_pts_fine(fishing_agg_2025)
+passenger_pts <- to_pts_fine(passenger_agg_2025)
+other_pts <- to_pts_fine(other_agg_2025)
+
+# Step 2: Build one shared template for all four rasters so extent & resolution match
+template <- rast(ext(-1859187, 1523868, -536860.2, 2269514), resolution = 5000, crs = "EPSG:3005")
+
+# Step 3: Rasterize each vessel category layer, summing values that land in the same cell
+to_rast <- function(pts) {
+  h <- rasterize(pts, template, field = "hours", fun = "sum")
+  k <- rasterize(pts, template, field = "kw_hours", fun = "sum")
+  r <- c(h, k)
+  names(r) <- c("hours", "kw_hours")
+  r
+}
+
+shipping_rast_2025_bcalb <- to_rast(shipping_pts)
+fishing_rast_2025_bcalb <- to_rast(fishing_pts)
+passenger_rast_2025_bcalb <- to_rast(passenger_pts)
+other_rast_2025_bcalb <- to_rast(other_pts)
+
+# Double check - do the extents and resolutions match? Yes!
+shipping_rast_2025_bcalb
+plot(log10(shipping_rast_2025_bcalb))
+
+fishing_rast_2025_bcalb
+plot(log10(fishing_rast_2025_bcalb))
+
+
+```
+
+```{r Saving rasters}
+#### Saving all 4 raster files to outputs folder - WGS84 projection
+rasters_wgs84 <- list(shipping = shipping_rast_2025_wgs84, 
+                fishing = fishing_rast_2025_wgs84, 
+                passenger = passenger_rast_2025_wgs84, 
+                other = other_rast_2025_wgs84)
+
+for (nm in names(rasters_wgs84)) {
+  writeRaster(rasters_wgs84[[nm]], 
+              here("outputs", paste0(nm, "_effort_2025_wgs84.tif")), 
+              overwrite = TRUE)
+}
+
+
+#### Saving all 4 raster files to outputs folder - BC Albers projection
+rasters_bcalb <- list(shipping = shipping_rast_2025_bcalb, 
+                fishing = fishing_rast_2025_bcalb, 
+                passenger = passenger_rast_2025_bcalb, 
+                other = other_rast_2025_bcalb)
+
+for (nm in names(rasters_bcalb)) {
+  writeRaster(rasters_bcalb[[nm]], 
+              here("outputs", paste0(nm, "_effort_2025_bcalb.tif")), 
+              overwrite = TRUE)
+}
+
+
+```
+
+# Multi-Year Fishing Effort (2018-2025)
+
+```{r Pulling multiple years of fishing data to create a rolling average raster}
+
+# Read in vessel effort all years CSV (all vessel classes, all years)
+vessel_effort_by_pixel_all_years <- read.csv(here("source_data", "ais_effort_by_pixel_0p05deg_all_years.csv.gz"))
+
+# Read in fishing activity by pixel yearly (only fishing activity, all years) -> this is the one we want!
+fishing_activity_by_pixel_yearly <- read.csv(here("source_data", "ais_fishing_activity_by_pixel_0p05deg_yearly.csv.gz"))
+
+### Using the Fishing Activity, All Years Dataset ###
+
+# Creating average fishing effort over 2018-2025
+yrs <- 2018:2025
+
+# Using same template from 2025 fishing effort so extents match
+template <- rast(ext(-1859187, 1523868, -536860.2, 2269514), resolution = 5000, crs = "EPSG:3005")
+
+# Create one aggregated kWh raster per year, using my agg function from before
+annual_kWh <- rast(lapply(yrs, function(y) {
+  df <- fishing_activity_by_pixel_yearly |> 
+    filter(year == y) |> #filters one year at a time, for 2018-2025
+    agg() # made this function earlier, sums hours and kWh by pixel
+  
+  fishing_8yr_pts <- to_pts_fine(df) #using same function as my 2025 reprojection code chunk above!
+  rasterize(fishing_8yr_pts, template, field = "kw_hours", fun = "sum", background = 0)
+  
+  # v <- vect(df, geom = c("lon_center", "lat_center"), crs = "EPSG:4326") |> #convert the table to points, labled as lon/lat degrees (in EPSG:4326)
+  #   project(crs(template)) #reprojects to BC Albers
+  # 
+  # rasterize(v, template, field = "kw_hours", fun = "sum", background = 0) #rasterizes on to template
+}))
+
+names(annual_kWh) <- as.character(yrs) # matches layer names to the years
+
+# Sanity check to confirm this loop worked!
+nlyr(annual_kWh) # 8 layers == 8 years!
+names(annual_kWh) #2018 - 2025
+plot(annual_kWh)
+
+# Mean annual kWh from 2018-2025
+cost_8yr <- mean(annual_kWh)
+names(cost_8yr) <- "kw_hours"
+ # cost_8yr <- mask(cost_8yr, template) #masking to study area
+
+# Plot to confirm
+plot(cost_8yr)
+global(cost_8yr, "range", na.rm = TRUE)
+
+# Save as a raster
+writeRaster(cost_8yr, here("outputs", "fishing_effort_8yr_avg.tif"), overwrite = TRUE)
+
+#### have not yet transformed it to include an area cost, going to do that in the prioritizr analysis script! #####
+```
+
+```{r eva trying a different way to do this (based on Gavin/Claude code) BAD NO WORK}
+
+effort <- read_csv(here("source_data", "ais_effort_by_pixel_0p05deg_2025.csv.gz"))
+study_bbox <- vect(here("clean_data", "gfwbbox_sm.shp"))|>
+  project(y="EPSG:3005")
+
+shipping <- c("cargo", "tanker", "cargo_or_tanker", 
+                             "cargo_or_reefer", "bunker_or_tanker", "container_reefer",
+                             "specialized_reefer", "reefer")
+effort_clean <- effort |>
+  mutate(type = case_when(
+    fishing_vessel %in% TRUE ~ "fishing",
+    vessel_class %in% "passenger" ~ "passenger",
+    vessel_class %in% shipping ~ "shipping",
+    .default = "other"
+  )
+  ) |> select(lon_center,lat_center,kw_hours, type)
+
+gfw_vector <- split(vect(effort_clean, geom=c("lon_center", "lat_center"), crs="EPSG:4326"), effort_clean$type)
+
+gfw_vector <- lapply(gfw_vector, project, y="EPSG:3005")
+
+gfw_vector
+
+ref <- ref <- rast(ext(study_bbox), res=5000, crs="EPSG:3005")
+
+
+gfw_rastlist <- lapply(names(gfw_vector), function(i){
+  gfw_layer <- rasterize(gfw_vector[[i]], ref, field="kw_hours", fun="sum", background=0)
+  names(gfw_layer) <- i
+  return(gfw_layer)
+})
+
+
+gfw_multilyr <- rast(gfw_rastlist)
+
+plot(log10(gfw_multilyr))
+```
+
+```{r Original raster building code - archived due to projection updates}
+
+#### Building rasters of each aggregated vessel activity layer 
+
+# Original code projected everything using WGS84
+# Updated: 26 Oct 2026 -> made a new set of rasters projected to BC Albers Equal Area Conic (second code lines for each category)
+# Updated: 27 Oct 2026 -> the BC Albers code below does not actually re-project to BC Albers, it just displays the raster in BC Albers.
+  # Replaced this code with the code chunk "Reprojecting aggregated GFW data into BC Albers" above
+
+### Shipping raster
+# WGS84
+shipping_rast_2025_wgs84 <- shipping_agg_2025 |>
+  rast(type = "xyz", crs = "EPSG:4326")
+
+plot(log10(shipping_rast_2025_wgs84)) # plot on a log10 scale because data is extremely skewed - this looks right! :) 
+
+# BC Albers
+shipping_rast_2025_bcalb <- shipping_agg_2025 |>
+  rast(type = "xyz", crs = "EPSG:3005", ext = ext(bbox_sm_bcalb))
+
+plot(log10(shipping_rast_2025_bcalb))
+
+
+### Fishing raster - only *active* fishing hours 
+# WGS84
+fishing_rast_2025_wgs84 <- fishing_agg_2025 |> 
+  rast(type = "xyz", crs = "EPSG:4326")
+
+plot(log10(fishing_rast_2025_wgs84))
+
+# BC Albers
+fishing_rast_2025_bcalb <- fishing_agg_2025 |> 
+  rast(type = "xyz", crs = "EPSG:3005")
+
+plot(log10(fishing_rast_2025_bcalb))
+
+
+### Passenger raster
+# WGS84
+passenger_rast_2025_wgs84 <- passenger_agg_2025 |>
+  rast(type = "xyz", crs = "EPSG:4326")
+
+plot(log10(passenger_rast_2025_wgs84))
+
+# BC Albers
+passenger_rast_2025_bcalb <- passenger_agg_2025 |>
+  rast(type = "xyz", crs = "EPSG:3005")
+
+plot(log10(passenger_rast_2025_bcalb))
+
+
+### Other non-fishing raster 
+# WGS84
+other_rast_2025_wgs84 <- other_agg_2025 |>
+  rast(type = "xyz", crs = "EPSG:4326")
+
+plot(log10(other_rast_2025_wgs84))
+
+# BC Albers
+other_rast_2025_bcalb <- other_agg_2025 |>
+  rast(type = "xyz", crs = "EPSG:3005")
+
+plot(log10(other_rast_2025_bcalb))
+
+
+```
+
+```{r Archived / messy re-projection code}
+
+# Messy code for re-projecting aggregated GFW data into BC Albers, first try used too large of grid, so tried again using finer points. Final code chunk above just shows the finer points code. 
+
+#### Re-Projecting aggregated GFW data into BC Albers
+# Coordinates associated with each cell need to be transformed to meters, currently in degrees in WGD84
+
+# Step 1: convert each aggregated vessel layer to **points** in the original CRS (WGS84), then project to BC Albers
+
+# Function that creates a vector of each pixel center, then projects to BC Albers
+to_pts <- function(df) {
+  vect(df, geom = c("lon_center", "lat_center"), crs = "EPSG:4326") |> 
+    project("EPSG:3005") 
+  }
+
+# Trying again, but with finer points to keep the \~5km output
+# This will split each source pixel into subcells before projecting = more points per new cell
+to_pts_fine <- function(df, fact = 5) {
+  r <- rast(df[, c("lon_center", "lat_center", "hours", "kw_hours")], 
+            type = "xyz", crs = "EPSG:4326") # creates a raster first
+  r_fine <- disagg(r, fact = fact) / (fact^2) # split cells into subcells, conserves totals
+  as.points(r_fine) |> project("EPSG:3005")
+}
+
+# Apply function to each aggregated data set
+shipping_pts <- to_pts(shipping_agg_2025) 
+fishing_pts <- to_pts(fishing_agg_2025) 
+passenger_pts <- to_pts(passenger_agg_2025) 
+other_pts <- to_pts(other_agg_2025)
+
+# Again, with finer points
+shipping_pts <- to_pts_fine(shipping_agg_2025)
+fishing_pts <- to_pts_fine(fishing_agg_2025)
+passenger_pts <- to_pts_fine(passenger_agg_2025)
+other_pts <- to_pts_fine(other_agg_2025)
+
+# Step 2: Build one shared template for all four rasters so extent & resolution match
+
+template <- rast(ext(-1859187, 1523868, -536860.2, 2269514), resolution = 5000, crs = "EPSG:3005")
+
+# Step 3: Rasterize each vessel category layer, summing values that land in the same cell
+
+to_rast <- function(pts) {
+  h <- rasterize(pts, template, field = "hours", fun = "sum")
+  k <- rasterize(pts, template, field = "kw_hours", fun = "sum")
+  r <- c(h, k)
+  names(r) <- c("hours", "kw_hours")
+  r
+}
+
+shipping_rast_2025_bcalb <- to_rast(shipping_pts) 
+fishing_rast_2025_bcalb <- to_rast(fishing_pts) 
+passenger_rast_2025_bcalb <- to_rast(passenger_pts) 
+other_rast_2025_bcalb <- to_rast(other_pts)
+
+# Double check - do the extents and resolutions match? Yes!
+shipping_rast_2025_bcalb 
+plot(shipping_rast_2025_bcalb) 
+plot(log10(shipping_rast_2025_bcalb))
+
+fishing_rast_2025_bcalb 
+plot(fishing_rast_2025_bcalb) 
+plot(other_rast_2025_bcalb) 
+plot(passenger_rast_2025_bcalb)
+```

@@ -1,0 +1,752 @@
+---
+title: "spp_rich_mapping"
+author: "ABL"
+format: html
+editor: visual
+---
+
+# Species Richness Mapping
+
+```{r Load libraries}
+#| message: false
+#| warning: false
+
+library(terra)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(rnaturalearthhires)
+library(ggspatial)
+library(ggrepel)
+library(here)
+library(janitor)
+library(tidyverse)
+library(stringr)
+library(prioritizr)
+library(gurobi)
+library(patchwork)
+library(collapse)
+library(data.table)
+library(R.utils)
+library(tidyterra)
+library(job)
+library(ggnewscale)
+library(slam)
+library(sf)
+
+```
+
+```{r Load layers}
+# Define target projection
+target_proj <- "EPSG:3005"
+
+# Define extent - matching Eva's mapping extent
+limits_mapping <- c(-160, -120, 36, 62) 
+
+# First pull in the country base maps from rnaturalearth as SpatVectors
+countries_sv <- ne_countries(country = c("United States of America", "Canada"), returnclass = "sv", scale="large") #return SpatVector in high-resolution to reduce blockiness
+
+# Pull ocean area from rnaturalearth
+ocean <- ne_download(scale=10L, type="ocean", category="physical", returnclass="sv")|>
+  crop(limits_mapping)
+
+# Crop countries to limits for faster rendering time 
+countries_sv <- terra::crop(countries_sv, terra::ext(limits_mapping))
+countries_bcalb <- terra::project(countries_sv, target_proj) # projecting into BC Albers
+
+# Pull in global eez lines, not just cropped to study area, crop to same limits
+eez_global <- vect(here("source_data", "eez_boundaries_v12.shp"))|>
+  terra::crop(ext(limits_mapping)) |>
+  project(target_proj)
+
+# Study area polygon, high seas area only (outside EEZ)
+study_area <- vect(here("clean_data", "studyarea_final_outside_eez.shp"))
+
+# EBSA 17 boundary, crop and project
+ebsa_17 <- vect(here("source_data", "NP_17_EBSA.shp")) |>
+  terra::crop(ext(limits_mapping)) |>
+  project(target_proj)
+
+# AquaX species richness raster
+aquax_multilayer_bcalb <- rast(here("outputs", "cropped_aquax_multilyr_bcalb.tif"))
+
+# Load in seamount data, including Cobb -- code from Eva's seamount map!
+seamounts <- read_csv(here("clean_data", "seamount_locations_classified.csv"), show_col_types = FALSE)
+cobb <- vect(here("clean_data", "cobb_seamount_wgs.shp"))
+
+seamounts_vect <- vect(seamounts, geom=c("X", "Y"), crs="EPSG:4326")
+
+# Define the seamounts inside our study area
+seamounts_in <- seamounts_vect |>
+  crop(study_area)
+
+# Seamounts outside of our study area
+seamount_out <- seamounts_vect |>
+  mask(study_area, inverse=TRUE)
+
+# Categorizing by into 3 seamount depth classes - adapted Eva's code with changes - not cropping just to study area
+# Do I need to reproject seamounts into BC Albers? 
+classes <- c("shallow", "middle", "deep")
+
+seamount_points <- lapply(classes, function(cl){
+  sm <- seamounts |> 
+    filter(class==cl)|>
+    vect(geom=c("X", "Y"), crs="EPSG:4326")
+})
+
+names(seamount_points) <- classes
+
+shallow_sm <- seamount_points[["shallow"]]
+middle_sm <- seamount_points[["middle"]]
+deep_sm <- seamount_points[["deep"]]
+
+# Pull in taxonomic richness -- code from Eva's newprioritizr script
+taxon_list <- list.files(here("outputs", "taxon_richness"), pattern="^tx.*\\.tif$", full.names=TRUE)
+
+taxon_rasts <- lapply(taxon_list, function(tx){
+  tx_name <- sub("^tx_richness_(.*)\\.tif$", "\\1", basename(tx))
+  rasts <- rast(tx)[["n_spp_current"]]
+  rasts <- project(rasts, target_proj, method="near")
+  
+  names(rasts) <- tx_name
+  
+  return(rasts)
+})
+
+# Save taxon rasters as rasters instead of a list
+taxon_current <- rast(taxon_rasts)
+
+plot(taxon_current) # confirmed that we have 12 separate taxa layers!
+
+names(taxon_current) # calling names of the 12 layers
+
+# Extract each taxon layer as its own raster
+cephalopods <- taxon_current[["cephalopods"]]
+corals <- taxon_current[["corals"]]
+crustacea_arthropods <- taxon_current[["crustacea_arthropods"]]
+echinoderms <- taxon_current[["echinoderms"]]
+elasmobranchs <- taxon_current[["elasmobranchs"]]
+fish <- taxon_current[["fish"]]
+marine_mammals <- taxon_current[["marine_mammals"]]
+molluscs <- taxon_current[["molluscs"]]
+other_inverts <- taxon_current[["other_inverts"]]
+polychaetes <- taxon_current[["polychaetes"]]
+reptiles <- taxon_current[["reptiles"]]
+sponges <- taxon_current[["sponges"]]
+
+cephalopods
+spp_rich_current
+
+```
+
+```{r Create separate species richness layers for each scenario, crop & mask to uniform cost raster}
+# Mirroring these steps from prioritizr analysis code
+
+# Extracting each layer (current day, plus two SSP scenarios @ 2050 and 2100)
+spp_rich_current <- aquax_multilayer_bcalb[["n_spp_current"]]
+spp_rich_45_50 <- aquax_multilayer_bcalb[["n_spp_45_50"]]
+spp_rich_45_100 <- aquax_multilayer_bcalb[["n_spp_45_100"]]
+spp_rich_85_50 <- aquax_multilayer_bcalb[["n_spp_85_50"]]
+spp_rich_85_100 <- aquax_multilayer_bcalb[["n_spp_85_100"]]
+
+# Check
+plot(spp_rich_current)
+spp_rich_current
+
+# Create a list of all of our species richness layers for the lapply loop
+species_rich_layers_unscaled <- list(spp_rich_current, spp_rich_45_50, spp_rich_45_100, spp_rich_85_50, spp_rich_85_100) 
+
+# Load in the 8-yr, spatially smoothed fishing raster
+fishing_8yr_smooth_bcalb <- rast(here("outputs/fishing_rasts_smoothed", "fishing_8yr_nbrhd_bcalb.tif"))
+
+# Make this a uniform cost by multiplying every cell by 0 and then adding 1
+constant_cost <- (fishing_8yr_smooth_bcalb*0)+1
+
+# Confirm that this made a uniform cost raster
+plot(constant_cost) # yes, every cell has a value of 1
+constant_cost
+
+# Resample, crop, and mask each layer to the uniform cost for mapping purposes
+spp_rich_unscale_masked <- lapply(species_rich_layers_unscaled, function(f){
+  f_aligned <- terra::resample(f, constant_cost, method = "near")
+  f_cropped <- terra::crop(f_aligned, constant_cost)
+  f_masked <- terra::mask(f_cropped, constant_cost)
+})
+
+# Check plot
+plot(spp_rich_unscale_masked[[1]])
+
+### LEFT OFF HERE 11/18 - questions/thoughts: 
+# I'm rethinking and it would be nice to have species richness for the whole map, not just the study area, and then include the study area polygon over top. So we don't need to mask the species richness layers to the study area. Instead, we need to crop the spp_rich rasters to the larger limits of the map so we can use them for mapping. Do this tomorrow! :) 
+
+spp_rich_unscale_maplimit <- lapply(species_rich_layers_unscaled, function(f){
+  f_cropped <- terra::crop(f, limits_mapping)
+  f_masked <- terra::mask(f_cropped, limits_mapping)
+})
+
+## Tried this, and I think that I'm not able to mask to the limits because it's a raster... I might be able to map without cropping the species richness! 
+```
+
+## Total Species Richness + Study Area Map
+```{r Create map!}
+
+spp_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = spp_rich_current, aes(fill = n_spp_current)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.3) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.5, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  theme_bw()
+spp_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "spp_rich_map.png"), spp_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+```
+
+## Total Species Richness + Seamounts Map
+```{r Create map + seamounts!}
+
+### All seamounts, no depth classification
+spp_rich_seamts_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = spp_rich_current, aes(fill = n_spp_current)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.3) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.5, fill=NA) +
+  geom_spatvector(data=seamounts_vect, aes(color = "Seamounts (Yesson et al., 2021)"), shape=17, size=0.6, alpha = 0.7) +
+  geom_spatvector(data=cobb, aes(color = "Seamounts (Yesson et al., 2021)"), shape=17, size=0.6, alpha = 0.7) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_color_manual(name = NULL, values = c("Seamounts (Yesson et al., 2021)" = "darkblue"), 
+                     guide = guide_legend(override.aes = list(shape = 17, size = 2, alpha = 1))) +  
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, 
+                         height = unit(1.5, "cm"), width = unit(1.5, "cm"),
+                         pad_x = unit(0.5, "cm"), pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr") +
+  theme_bw()
+spp_rich_seamts_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "spp_rich_seamts_map.png"), spp_rich_seamts_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+#######
+
+# Depth-Classified Seamounts
+# Colors to match Eva's map
+shallow <- "#C6DBEF"
+middle <- "#6BAED6"
+deep <- "#08519C"
+abyss <- "#D9D9D9"
+shallow_lite <- "paleturquoise2"
+
+# Making the map
+spp_rich_seamts_class_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = spp_rich_current, aes(fill = n_spp_current)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.3) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.5, fill=NA) +
+  geom_spatvector(data=deep_sm, aes(color="Deep Peaks (deeper than 1500m)"),shape=19, size=0.5, alpha = 0.6, key_glyph="point")+
+  geom_spatvector(data=middle_sm, aes(color = "Middle Peaks (between 1500m and 200m)"), shape=19, size=0.5, alpha = 0.6, key_glyph="point") +
+  geom_spatvector(data=shallow_sm, aes(color = "Shallow Peaks (200m and shallower)"), shape=19, size=0.5, alpha = 0.6, key_glyph="point") +
+  geom_spatvector(data=cobb, aes(color = "Shallow Peaks (200m and shallower)"), shape=19, size=0.5, alpha=0.6, key_glyph="point") +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_color_manual(name = "Seamounts (Yesson et al., 2021)", values = c("Shallow Peaks (200m and shallower)" = shallow_lite, "Middle Peaks (between 1500m and 200m)" = middle, "Deep Peaks (deeper than 1500m)" = deep), breaks=c("Shallow Peaks (200m and shallower)", "Middle Peaks (between 1500m and 200m)", "Deep Peaks (deeper than 1500m)"), guide = guide_legend(override.aes = list(shape = 19, size = 2, alpha = 0.75))) +  
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, 
+                         height = unit(1.5, "cm"), width = unit(1.5, "cm"),
+                         pad_x = unit(0.5, "cm"), pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr") +
+  theme_bw()
+spp_rich_seamts_class_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "spp_rich_seamts_class_map.png"), spp_rich_seamts_class_map, dpi = 300,
+       height=8, width=8, unit="in")
+
+# Create a side-by-side of the species richness and the seamounts + spp richness
+# Using patchwork
+spp_rich_side_by_side <- spp_rich_map + spp_rich_seamts_class_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "spp_rich_side_by_side.png"), spp_rich_side_by_side, dpi = 300,
+       height=10, width=14, unit="in")
+
+```
+
+## Total Species Richness + EBSA Map
+```{r Species richness + EBSA + seamounts}
+ebsa_colorblind_friendly <- "#56B4E9"
+
+### All seamounts, no depth classification, plus EBSA
+spp_rich_EBSA_smts_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = spp_rich_current, aes(fill = n_spp_current)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.3) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.5, fill=NA) +
+  geom_spatvector(data=seamounts_vect, aes(color = "Seamounts (Yesson et al., 2021)"), shape=17, size=0.6, alpha = 0.7) +
+  geom_spatvector(data=cobb, aes(color = "Seamounts (Yesson et al., 2021)"), shape=17, size=0.6, alpha = 0.7) +
+  geom_spatvector(data=ebsa_17, aes(linetype="EBSA 17"), fill = NA, color = ebsa_colorblind_friendly, size = 0.6, alpha = 0.7) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid", "EBSA 17"="solid"), breaks=c("EEZ", "Study Area", "EBSA 17")) +
+  scale_color_manual(name = NULL, values = c("Seamounts (Yesson et al., 2021)" = "darkblue"), 
+                     guide = guide_legend(override.aes = list(shape = 17, size = 2, alpha = 1))) +  
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, 
+                         height = unit(1.5, "cm"), width = unit(1.5, "cm"),
+                         pad_x = unit(0.5, "cm"), pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr") +
+  theme_bw()
+spp_rich_EBSA_smts_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "spp_rich_EBSA_smts_map.png"), spp_rich_EBSA_smts_map, dpi = 300,
+       height=8, width=8, unit="in")
+
+## EBSA only, no seamounts
+spp_rich_EBSA_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = spp_rich_current, aes(fill = n_spp_current)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.3) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.5, fill=NA) +
+  geom_spatvector(data=ebsa_17, aes(linetype="EBSA 17"), fill = NA, color = ebsa_colorblind_friendly, size = 0.5, alpha = 0.7) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid", "EBSA 17"="solid"), breaks=c("EEZ", "Study Area", "EBSA 17")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, 
+                         height = unit(1.5, "cm"), width = unit(1.5, "cm"),
+                         pad_x = unit(0.5, "cm"), pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr") +
+  theme_bw()
+spp_rich_EBSA_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "spp_rich_EBSA_map.png"), spp_rich_EBSA_map, dpi = 300,
+       height=8, width=8, unit="in")
+```
+
+## Taxa-Separated Species Richness Maps
+Create taxa-separated species richness maps
+
+```{r Cephalopods}
+
+# cephalopods
+cephalopods_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "dodgerblue4", color = NA)+
+  geom_spatraster(data = cephalopods, aes(fill = cephalopods)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Cephalopod Species Richness")+
+  theme_bw()
+cephalopods_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "cephalopods_rich_map.png"), cephalopods_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Corals}
+
+# corals
+corals_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, aes(color = "Not Present (as Modeled)"), fill = "dodgerblue4")+
+  geom_spatraster(data = corals, aes(fill = corals)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  scale_color_manual(name = NULL, values = c("Not Present (as Modeled)" = "dodgerblue4")) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  guides(fill = guide_colorbar(order = 1),
+         color = guide_legend(order = 2),
+         linetype = guide_legend(order = 3)) +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Coral Species Richness")+
+  theme_bw()
+corals_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "corals_rich_map.png"), corals_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Crustacea Arthropods}
+
+# crustacea_arthropods
+crustacea_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = crustacea_arthropods, aes(fill = crustacea_arthropods)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Crustacea (Arthropods) Species Richness")+
+  theme_bw()
+crustacea_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "crustacea_rich_map.png"), crustacea_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Echinoderms}
+
+# echinoderms
+echinoderms_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = echinoderms, aes(fill = echinoderms)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Echinoderm Species Richness")+
+  theme_bw()
+echinoderms_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "echinoderms_rich_map.png"), echinoderms_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Elasmobranchs}
+
+# elasmobranchs
+elasmobranchs_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, aes(color = "Not Present (as Modeled)"), fill = "dodgerblue4")+
+  geom_spatraster(data = elasmobranchs, aes(fill = elasmobranchs)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_color_manual(name = NULL, values=c("Not Present (as Modeled)" = "dodgerblue4")) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+    guides(fill = guide_colorbar(order = 1), 
+           color = guide_legend(order = 2),
+           linetype = guide_legend(order = 3)) +
+    coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Elasmobranch Species Richness")+
+  theme_bw()
+elasmobranchs_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "elasmobranchs_rich_map.png"), elasmobranchs_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Fish}
+
+# fish
+fish_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = fish, aes(fill = fish)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Fish Species Richness")+
+  theme_bw()
+fish_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "fish_rich_map.png"), fish_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Marine Mammals}
+
+# marine_mammals
+marine_mammals_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = marine_mammals, aes(fill = marine_mammals)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Marine Mammal Species Richness")+
+  theme_bw()
+marine_mammals_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "marine_mammals_rich_map.png"), marine_mammals_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Molluscs}
+
+# molluscs
+molluscs_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = molluscs, aes(fill = molluscs)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Mollusk Species Richness")+ # using American spelling of mollusks for title
+  theme_bw()
+molluscs_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "molluscs_rich_map.png"), molluscs_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Other Inverts}
+
+# other_inverts
+other_inverts_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, fill = "grey85", color = NA)+
+  geom_spatraster(data = other_inverts, aes(fill = other_inverts)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Other Invertebrate Species Richness")+ 
+  theme_bw()
+other_inverts_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "other_inverts_rich_map.png"), other_inverts_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Polychaetes}
+
+# polychaetes
+polychaetes_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, aes(color = "Not Present (as Modeled)"), fill = "dodgerblue4")+
+  geom_spatraster(data = polychaetes, aes(fill = polychaetes)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_color_manual(name = NULL, values = c("Not Present (as Modeled)" = "dodgerblue4"))+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  guides(fill = guide_colorbar(order = 1),
+         color = guide_legend(order = 2),
+         linetype = guide_legend(order = 3)) +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Polychaete Species Richness")+
+  theme_bw()
+polychaetes_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "polychaetes_rich_map.png"), polychaetes_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Reptiles}
+
+# reptiles
+reptiles_rich_map <- ggplot() +
+  geom_spatvector(data=ocean, aes(color = "Not Present (as Modeled)"), fill = "dodgerblue4")+
+  geom_spatraster(data = reptiles, aes(fill = reptiles)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_color_manual(name=NULL, values=c("Not Present (as Modeled)" = "dodgerblue4"))+
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  guides(fill = guide_colorbar(order = 1),
+         color = guide_legend(order = 2),
+         linetype = guide_legend(order = 3)) +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Reptile Species Richness")+
+  theme_bw()
+reptiles_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "reptiles_rich_map.png"), reptiles_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r sponges}
+
+# sponges
+sponges_rich_map <- ggplot() +
+   geom_spatvector(data=ocean, aes(color = "Not Present (as Modeled)"), fill = "dodgerblue4")+
+  geom_spatraster(data = sponges, aes(fill = sponges)) +
+  geom_spatvector(data = countries_bcalb, fill = "white", color = "grey") +
+  geom_spatvector(data = study_area, fill = NA, color = "white", alpha = 0.5, linewidth = 1.5) +
+  geom_spatvector(data = eez_global, fill=NA, color = "white", alpha= 0.5, linewidth = 1.5) + 
+  geom_spatvector(data = study_area, aes(linetype="Study Area"), fill = NA, color = "grey20", alpha = 0.5, linewidth = 0.6) +
+  geom_spatvector(data = eez_global, aes(linetype="EEZ"), color = "black", linewidth = 0.8, fill=NA) +
+  scale_color_manual(name=NULL, values=c("Not Present (as Modeled)" = "dodgerblue4")) +
+  scale_linetype_manual(name=NULL, values=c("EEZ"="dashed", "Study Area"="solid"), breaks=c("EEZ", "Study Area")) +
+  scale_fill_viridis_c(name = "Number of Species Present", option = "rocket",
+                       direction = -1, na.value = "transparent") +
+  guides(fill = guide_colorbar(order = 1),
+         color = guide_legend(order = 2),
+         linetype = guide_legend(order = 3)) +
+  coord_sf(xlim = c(-153, -120), ylim = c(39.75, 60.15), crs = sf::st_crs(4326), expand = FALSE) +
+  annotation_north_arrow(location="tr", which_north="true", 
+                         style=north_arrow_fancy_orienteering, height = unit(1.5, "cm"),
+    width = unit(1.5, "cm"),
+    pad_x = unit(0.5, "cm"),
+    pad_y = unit(1.5, "cm")) +
+  annotation_scale(location="tr")+
+  labs(title = "Sponge Species Richness")+
+  theme_bw()
+sponges_rich_map
+
+# Save to outputs
+ggsave(here("outputs/maps", "sponges_rich_map.png"), sponges_rich_map, dpi = 300,
+       height=6, width=8, unit="in")
+
+```
+
+```{r Combining all taxa-separated species richness maps into one large side-by-side}
+# Using patchwork
+combined_taxa_map <- cephalopods_rich_map +  corals_rich_map + crustacea_rich_map + echinoderms_rich_map / elasmobranchs_rich_map + fish_rich_map + marine_mammals_rich_map + molluscs_rich_map / other_inverts_rich_map + polychaetes_rich_map + reptiles_rich_map + sponges_rich_map
+combined_taxa_map
+
+# this looks crazy! I think I'll leave this off for now unless we need it
+```
